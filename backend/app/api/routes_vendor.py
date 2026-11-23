@@ -113,6 +113,12 @@ class ConnectionManager:
             if not self.active_connections[vendor_id]:
                 del self.active_connections[vendor_id]
 
+    def is_connected(self, vendor_id: str) -> bool:
+        """Returns True if the vendor currently has at least one active WebSocket connection."""
+        clean = os.path.basename(str(vendor_id).strip())
+        raw = str(vendor_id).strip()
+        return bool(self.active_connections.get(clean) or self.active_connections.get(raw))
+
     async def broadcast_to_vendor(self, vendor_id: str, message: dict):
         if vendor_id in self.active_connections:
             for connection in list(self.active_connections[vendor_id]):

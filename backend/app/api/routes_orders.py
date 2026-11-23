@@ -636,12 +636,13 @@ async def select_cash_order(order_id: str):
     # Broadcast status update to customer tracking WebSocket
     await order_ws_manager.broadcast_to_vendor(order_id, cash_event)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "new-job", cash_event)
-    trigger_fcm_notification(
-        order["vendor_id"],
-        title="🚨 New Print Job (Cash)",
-        body=f"Order #{order_id[:8]} • ₹{cash_event['total_amount']}",
-        data=cash_event,
-    )
+    if not manager.is_connected(order["vendor_id"]):
+        trigger_fcm_notification(
+            order["vendor_id"],
+            title="🚨 New Print Job (Cash)",
+            body=f"Order #{order_id[:8]} • ₹{cash_event['total_amount']}",
+            data=cash_event,
+        )
 
     return {
         "success": True,
@@ -964,12 +965,13 @@ async def claim_paid_order(
     await order_ws_manager.broadcast_to_vendor(order_id, claim_event)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "payment-claimed", claim_event)
     _trigger_pusher(f"order-{order_id}", "payment-claimed", claim_event)
-    trigger_fcm_notification(
-        order["vendor_id"],
-        title="💰 Payment Claimed (UPI)",
-        body=f"Order #{order_id[:8]} • ₹{claim_event['amount']} • UTR: {claim_event['utr_number']}",
-        data=claim_event,
-    )
+    if not manager.is_connected(order["vendor_id"]):
+        trigger_fcm_notification(
+            order["vendor_id"],
+            title="💰 Payment Claimed (UPI)",
+            body=f"Order #{order_id[:8]} • ₹{claim_event['amount']} • UTR: {claim_event['utr_number']}",
+            data=claim_event,
+        )
 
     return {
         "success": True,
@@ -1130,12 +1132,13 @@ async def verify_order_payment(
     _trigger_pusher(f"vendor-{order['vendor_id']}", "new-job", event_payload)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "payment-verified", verified_event)
     _trigger_pusher(f"order-{order_id}", "payment-verified", verified_event)
-    trigger_fcm_notification(
-        order["vendor_id"],
-        title="✅ Order Paid & Ready to Print",
-        body=f"Order #{order_id[:8]} • ₹{event_payload.get('order', {}).get('total_amount', '')}",
-        data=event_payload,
-    )
+    if not manager.is_connected(order["vendor_id"]):
+        trigger_fcm_notification(
+            order["vendor_id"],
+            title="✅ Order Paid & Ready to Print",
+            body=f"Order #{order_id[:8]} • ₹{event_payload.get('order', {}).get('total_amount', '')}",
+            data=event_payload,
+        )
 
     return {
         "status": "paid",
