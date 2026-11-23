@@ -63,6 +63,32 @@ class TestOrdersIntegration(unittest.TestCase):
         self.assertNotIn("ORD-TEST-1", ORDERS)
         self.assertEqual(len(ORDERS), 0)
 
+    def test_in_place_order_mutation_persists_to_sqlite(self):
+        """Verify that modifying an order dictionary in place (like claim-paid) auto-persists to SQLite."""
+        ORDERS["ORD-CLAIM-1"] = {
+            "order_id": "ORD-CLAIM-1",
+            "vendor_id": "v_claim",
+            "status": "awaiting_payment",
+            "payment_status": "PENDING_PAYMENT",
+            "total_amount": 35.0,
+        }
+
+        # Retrieve order dictionary as routes do:
+        order = ORDERS.get("ORD-CLAIM-1")
+        self.assertIsNotNone(order)
+
+        # Mutate in-place without explicit ORDERS[...] = assignment:
+        order["status"] = "UPI_CLAIMED"
+        order["payment_status"] = "PAYMENT_CLAIMED"
+        order["utr_number"] = "123456789012"
+        save_orders_to_disk()
+
+        # Fetch afresh from SQLite database:
+        fresh = ORDERS.get("ORD-CLAIM-1")
+        self.assertEqual(fresh["status"], "UPI_CLAIMED")
+        self.assertEqual(fresh["payment_status"], "PAYMENT_CLAIMED")
+        self.assertEqual(fresh["utr_number"], "123456789012")
+
 
 if __name__ == "__main__":
     unittest.main()

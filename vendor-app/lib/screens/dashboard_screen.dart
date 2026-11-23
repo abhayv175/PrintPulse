@@ -51,7 +51,7 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingObserver {
   final GlobalKey _qrCaptureKey = GlobalKey();
   final GlobalKey<HistoryScreenState> _historyScreenKey =
       GlobalKey<HistoryScreenState>();
@@ -94,6 +94,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _currentPageValue = _currentTabIndex.toDouble();
     _pageValueNotifier = ValueNotifier<double>(_currentPageValue);
     _pageController = PageController(initialPage: _currentTabIndex);
@@ -523,7 +524,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted && !_isDisposed) {
+      _loadInitialOrders();
+      _loadVendorStats();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _isDisposed = true;
     _pollingTimer?.cancel();
     _pageController.removeListener(_handlePageScroll);
@@ -2216,6 +2226,80 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ],
             ).animate().fadeIn(duration: 400.ms).slideY(begin: 0.1, end: 0),
 
+            if (_activeQueueOrders.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              GestureDetector(
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  _pageController.animateToPage(
+                    1,
+                    duration: const Duration(milliseconds: 320),
+                    curve: Curves.easeOutCubic,
+                  );
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF7C3AED), Color(0xFF6D28D9)],
+                    ),
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF7C3AED).withValues(alpha: 0.35),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.2),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.print_rounded,
+                          color: Colors.white,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${_activeQueueOrders.length} ${_activeQueueOrders.length == 1 ? "Print Job" : "Print Jobs"} in Live Queue',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                            const Text(
+                              'Tap to view and print incoming documents',
+                              style: TextStyle(
+                                color: Colors.white70,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(
+                        Icons.arrow_forward_ios_rounded,
+                        color: Colors.white70,
+                        size: 14,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+
             const SizedBox(height: 20),
 
             // Featured Counter QR Trigger Card
@@ -2598,72 +2682,87 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
           // Orders List or Empty Glass State
           Expanded(
-            child: activeQueueOrders.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 32.0),
-                      child: GlassContainer(
-                        borderRadius: 28,
-                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 36),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 76,
-                              height: 76,
-                              decoration: BoxDecoration(
-                                color: AppColors.primaryPurple.withValues(alpha: 0.1),
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(
-                                Icons.hourglass_empty_rounded,
-                                color: AppColors.primaryPurple,
-                                size: 36,
-                              ),
-                            ),
-                            const SizedBox(height: 20),
-                            Text(
-                              'Queue is Empty',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: primaryTextColor,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Waiting for walk-in scans...\nNew customer print jobs will appear instantly.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: secondaryTextColor,
-                                height: 1.45,
-                              ),
-                            ),
-                            const SizedBox(height: 24),
-                            ElevatedButton.icon(
-                              onPressed: _showQrModal,
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: AppColors.primaryPurple,
-                                foregroundColor: Colors.white,
-                                elevation: 0,
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(9999),
+            child: RefreshIndicator(
+              onRefresh: () async {
+                await _loadInitialOrders();
+                await _loadVendorStats();
+              },
+              color: AppColors.primaryPurple,
+              child: activeQueueOrders.isEmpty
+                  ? LayoutBuilder(
+                      builder: (context, constraints) => SingleChildScrollView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                          child: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 32.0),
+                              child: GlassContainer(
+                                borderRadius: 28,
+                                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 36),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 76,
+                                      height: 76,
+                                      decoration: BoxDecoration(
+                                        color: AppColors.primaryPurple.withValues(alpha: 0.1),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: const Icon(
+                                        Icons.hourglass_empty_rounded,
+                                        color: AppColors.primaryPurple,
+                                        size: 36,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 20),
+                                    Text(
+                                      'Queue is Empty',
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.bold,
+                                        color: primaryTextColor,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'Waiting for walk-in scans...\nNew customer print jobs will appear instantly.',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: secondaryTextColor,
+                                        height: 1.45,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 24),
+                                    ElevatedButton.icon(
+                                      onPressed: _showQrModal,
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: AppColors.primaryPurple,
+                                        foregroundColor: Colors.white,
+                                        elevation: 0,
+                                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(9999),
+                                        ),
+                                      ),
+                                      icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                                      label: const Text(
+                                        'Display Counter QR',
+                                        style: TextStyle(fontWeight: FontWeight.w700),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                              label: const Text(
-                                'Display Counter QR',
-                                style: TextStyle(fontWeight: FontWeight.w700),
-                              ),
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                    ),
-                  ).animate().fadeIn(duration: 350.ms)
-                : ListView.separated(
+                    ).animate().fadeIn(duration: 350.ms)
+                  : ListView.separated(
+                      physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.only(top: 4, left: 20, right: 20, bottom: 100),
                     itemCount: activeQueueOrders.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 14),
@@ -3371,6 +3470,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       );
                     },
                   ),
+            ),
           ),
         ],
       ),

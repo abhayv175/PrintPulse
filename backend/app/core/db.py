@@ -198,6 +198,44 @@ def prune_vendor_documents(vendor_id: str, max_allowed: int = 5) -> List[str]:
     return pruned_order_ids
 
 
+class BoundOrderDict(dict):
+    """
+    A dictionary representing an order loaded from SQLite that auto-persists in-place mutations
+    (e.g., order['status'] = ..., order.update(...), order.pop(...)) directly back to SQLite.
+    This guarantees that route handlers mutating an order dictionary immediately sync to the database.
+    """
+    def __init__(self, order_id: str, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._order_id = str(order_id).strip()
+        self._sync_enabled = False
+
+    def _sync(self):
+        if getattr(self, "_sync_enabled", False):
+            self._sync_enabled = False
+            try:
+                save_order(self)
+            finally:
+                self._sync_enabled = True
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._sync()
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._sync()
+
+    def pop(self, key, default=None):
+        val = super().pop(key, default)
+        self._sync()
+        return val
+
+    def setdefault(self, key, default=None):
+        val = super().setdefault(key, default)
+        self._sync()
+        return val
+
+
 def save_order(order_dict: Dict[str, Any], max_vendor_docs: int = 5) -> None:
     """
     Persists an order dictionary to SQLite and enforces the 5-document cap for that vendor.
@@ -206,12 +244,20 @@ def save_order(order_dict: Dict[str, Any], max_vendor_docs: int = 5) -> None:
         return
 
     order_id = str(order_dict["order_id"]).strip()
-    existing = get_order(order_id)
-    if existing:
-        merged = dict(existing)
-        merged.update(order_dict)
-    else:
-        merged = dict(order_dict)
+
+    # Query existing row directly from SQLite to avoid recursive wrapper instantiation
+    existing = {}
+    with get_db_connection() as conn:
+        cursor = conn.execute("SELECT payload_json FROM orders WHERE order_id = ?;", (order_id,))
+        row = cursor.fetchone()
+        if row and row["payload_json"]:
+            try:
+                existing = json.loads(row["payload_json"])
+            except Exception:
+                pass
+
+    merged = dict(existing)
+    merged.update(dict(order_dict))
 
     vendor_id = str(merged.get("vendor_id", "default")).strip()
     status = str(merged.get("status", "awaiting_payment")).strip()
@@ -274,7 +320,7 @@ def save_order(order_dict: Dict[str, Any], max_vendor_docs: int = 5) -> None:
 
 
 def get_order(order_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieves an order dictionary by ID."""
+    """Retrieves an order dictionary by ID wrapped in a BoundOrderDict for automatic persistence."""
     if not order_id:
         return None
     with get_db_connection() as conn:
@@ -282,7 +328,11 @@ def get_order(order_id: str) -> Optional[Dict[str, Any]]:
         row = cursor.fetchone()
         if row and row["payload_json"]:
             try:
-                return json.loads(row["payload_json"])
+                data = json.loads(row["payload_json"])
+                bound = BoundOrderDict(order_id.strip())
+                bound.update(data)
+                bound._sync_enabled = True
+                return bound
             except Exception:
                 pass
     return None
@@ -492,6 +542,7 @@ class SQLiteOrderStore(MutableMapping):
 ORDERS: SQLiteOrderStore = SQLiteOrderStore()
 
 
-def save_orders_to_disk() -> None:
-    """Compatibility no-op: Orders are written directly to SQLite upon assignment."""
-    pass
+def save_orders_to_disk(order: Optional[Dict[str, Any]] = None) -> None:
+    """Compatibility helper: Persists order directly to SQLite."""
+    if order and isinstance(order, dict) and order.get("order_id"):
+        save_order(order)

@@ -372,7 +372,8 @@ async def create_order(payload: CreateOrderRequest):
         "locked_amount": pricing.total_amount,
         "cart_invalidated": False,
     }
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
 
     return {
         "order_id": order_id,
@@ -479,7 +480,8 @@ async def update_order_status(
         if new_status == "completed":
             order["payment_status"] = "COMPLETED"
 
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
 
     status_payload = _build_status_event_payload(order, new_status)
     await order_ws_manager.broadcast_to_vendor(order_id, status_payload)
@@ -611,7 +613,8 @@ async def select_cash_order(order_id: str):
     if not order.get("payer_name") or order.get("payer_name") == "UPI Customer":
         order["payer_name"] = f"Cash Customer (#{token_code})"
 
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
     summary = _format_order_summary(order_id, order)
 
     cash_event = {
@@ -678,7 +681,8 @@ async def confirm_cash_order(order_id: str):
     if not order.get("payer_name") or order.get("payer_name") == "UPI Customer":
         order["payer_name"] = f"Cash Customer (#{token})"
 
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
     summary = _format_order_summary(order_id, order)
 
     confirm_event = {
@@ -936,7 +940,8 @@ async def claim_paid_order(
     if payload and payload.payer_name and payload.payer_name.strip():
         order["payer_name"] = payload.payer_name.strip()
 
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
     summary = _format_order_summary(order_id, order)
 
     claim_event = {
@@ -1101,7 +1106,8 @@ async def verify_order_payment(
     elif not order.get("payer_name"):
         order["payer_name"] = "UPI Customer"
 
-    save_orders_to_disk()
+    ORDERS[order_id] = order
+    save_orders_to_disk(order)
     summary = _format_order_summary(order_id, order)
     event_payload = _build_paid_event_payload(order)
     verified_event = {
