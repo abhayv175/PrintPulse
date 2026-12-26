@@ -5,10 +5,17 @@ from PIL import Image, ImageOps
 import pymupdf
 
 
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_PAGE_RANGE_LEN = 256
+MAX_COPIES_LIMIT = 100
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
 def parse_page_range(range_str: Optional[str], max_pages: int) -> List[int]:
     """
     Parses a human page-range string (e.g. 'all', '1-3', '1,3-5') into sorted
     0-based page indices bounded by [0, max_pages - 1].
+    Clamps range bounds before iterating to prevent CPU DoS.
     """
     if max_pages <= 0:
         return []
@@ -16,6 +23,8 @@ def parse_page_range(range_str: Optional[str], max_pages: int) -> List[int]:
     cleaned = (range_str or "all").strip().lower()
     if cleaned in ("", "all", "*"):
         return list(range(max_pages))
+    if len(cleaned) > MAX_PAGE_RANGE_LEN:
+        raise ValueError("Page range specification is too long.")
 
     selected: List[int] = []
     seen = set()
@@ -31,13 +40,23 @@ def parse_page_range(range_str: Optional[str], max_pages: int) -> List[int]:
                 end_page = int(bounds[1].strip())
             except ValueError:
                 continue
-            step = 1 if start_page <= end_page else -1
-            for page_num in range(start_page, end_page + step, step):
-                if 1 <= page_num <= max_pages:
-                    idx = page_num - 1
-                    if idx not in seen:
-                        seen.add(idx)
-                        selected.append(idx)
+            if start_page <= end_page:
+                clamped_start = max(1, start_page)
+                clamped_end = min(max_pages, end_page)
+                if clamped_start > clamped_end:
+                    continue
+                iterator = range(clamped_start, clamped_end + 1)
+            else:
+                clamped_start = min(max_pages, start_page)
+                clamped_end = max(1, end_page)
+                if clamped_start < clamped_end:
+                    continue
+                iterator = range(clamped_start, clamped_end - 1, -1)
+            for page_num in iterator:
+                idx = page_num - 1
+                if idx not in seen:
+                    seen.add(idx)
+                    selected.append(idx)
         else:
             try:
                 page_num = int(part)
@@ -58,10 +77,18 @@ def _append_image_to_doc(
     is_bw: bool,
     orientation: str = "portrait",
 ) -> None:
-    """Converts an uploaded JPG/PNG image to A4 PDF (grayscale if B&W) and appends it."""
+    """Converts an uploaded JPG/PNG/WEBP image to A4 PDF (compositing alpha on white)."""
     with Image.open(filepath) as img:
         img = ImageOps.exif_transpose(img)
-        converted = img.convert("L") if is_bw else img.convert("RGB")
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            converted = bg.convert("L") if is_bw else bg
+        else:
+            converted = img.convert("L") if is_bw else img.convert("RGB")
+        if max(converted.size) > 3508:
+            converted.thumbnail((3508, 3508), Image.Resampling.LANCZOS)
         img_buf = io.BytesIO()
         converted.save(img_buf, format="PNG")
         img_bytes = img_buf.getvalue()
@@ -156,7 +183,9 @@ def build_print_ready_pdf(
         for entry in document_entries:
             filepath = entry.get("filepath", "")
             if not filepath or not os.path.exists(filepath):
-                continue
+                raise FileNotFoundError(
+                    "One or more staged files were removed before PDF generation completed."
+                )
 
             doc_doc = pymupdf.open()
             try:

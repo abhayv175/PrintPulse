@@ -86,9 +86,23 @@ class _OnboardingDialogState extends State<OnboardingDialog> {
     });
 
     final String shopName = _shopNameController.text.trim();
-    final double bwPrice = double.tryParse(_bwPriceController.text.trim()) ?? 2.0;
-    final double colorPrice =
-        double.tryParse(_colorPriceController.text.trim()) ?? 10.0;
+    final double? bwParsed = double.tryParse(_bwPriceController.text.trim());
+    final double? colorParsed =
+        double.tryParse(_colorPriceController.text.trim());
+    if (bwParsed == null ||
+        !bwParsed.isFinite ||
+        bwParsed <= 0 ||
+        colorParsed == null ||
+        !colorParsed.isFinite ||
+        colorParsed <= 0) {
+      setState(() {
+        _isSubmitting = false;
+        _errorMessage = 'Please enter valid positive finite print prices.';
+      });
+      return;
+    }
+    final double bwPrice = bwParsed;
+    final double colorPrice = colorParsed;
     final String upiId = _upiIdController.text.trim();
 
     final client = widget.testHttpClient ?? http.Client();
@@ -99,7 +113,9 @@ class _OnboardingDialogState extends State<OnboardingDialog> {
       final response = await client
           .patch(
             uri,
-            headers: {'Content-Type': 'application/json'},
+            headers: await ApiConfig.authHeaders(
+              base: {'Content-Type': 'application/json'},
+            ),
             body: jsonEncode({
               'shop_name': shopName,
               'bw_price': bwPrice,
@@ -111,10 +127,9 @@ class _OnboardingDialogState extends State<OnboardingDialog> {
           .timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200) {
-        // Persist onboarding details in local SharedPreferences
+        // Persist onboarding details without overwriting the vendor's Google display name
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('shop_name', shopName);
-        await prefs.setString('name', shopName);
         await prefs.setString('vendor_name', shopName);
         await prefs.setDouble('bw_price', bwPrice);
         await prefs.setDouble('color_price', colorPrice);
@@ -125,11 +140,11 @@ class _OnboardingDialogState extends State<OnboardingDialog> {
         if (!mounted) return;
         Navigator.of(context).pop(true);
       } else {
-        String detail = 'Server returned HTTP ${response.statusCode}';
+        String detail = 'Could not save setup (HTTP ${response.statusCode}).';
         try {
           final decoded = jsonDecode(response.body);
-          if (decoded is Map && decoded['detail'] != null) {
-            detail = decoded['detail'].toString();
+          if (decoded is Map && decoded['detail'] is String) {
+            detail = decoded['detail'] as String;
           }
         } catch (_) {}
         if (mounted) {
@@ -139,9 +154,11 @@ class _OnboardingDialogState extends State<OnboardingDialog> {
         }
       }
     } catch (e) {
+      debugPrint('Onboarding submit error: $e');
       if (mounted) {
         setState(() {
-          _errorMessage = 'Network error: ${e.toString()}';
+          _errorMessage =
+              'Network error saving shop details. Please check your connection and try again.';
         });
       }
     } finally {

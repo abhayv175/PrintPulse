@@ -65,7 +65,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
         final rawShopUrl = data['shop_url']?.toString().trim() ?? '';
         final shopUrl = rawShopUrl.isNotEmpty
-            ? rawShopUrl
+            ? ApiConfig.normalizeLegacyHost(rawShopUrl)
             : ApiConfig.customerShopUrl(vendorId);
 
         // Cache vendor credentials & profile in SharedPreferences
@@ -112,7 +112,7 @@ class _AuthScreenState extends State<AuthScreen> {
           setState(() {
             _isLoading = false;
           });
-          await showDialog<bool>(
+          final completed = await showDialog<bool>(
             context: context,
             barrierDismissible: false,
             builder: (_) => OnboardingDialog(
@@ -125,15 +125,17 @@ class _AuthScreenState extends State<AuthScreen> {
               testHttpClient: widget.testHttpClient,
             ),
           );
-          await prefs.setBool('onboarding_completed', true);
+          if (completed == true) {
+            await prefs.setBool('onboarding_completed', true);
+          } else {
+            return;
+          }
         }
 
         if (!mounted) return;
 
-        // Dismiss any active SnackBars before route transition
         ScaffoldMessenger.of(context).clearSnackBars();
 
-        // Request notification permission when logging in so real-time order alerts appear
         try {
           await NotificationService.requestPermission();
           NotificationService.subscribeToVendorTopic(vendorId);
@@ -143,22 +145,31 @@ class _AuthScreenState extends State<AuthScreen> {
 
         if (!mounted) return;
 
-        // Update top-level auth state declaratively
-        activeVendorIdNotifier.value = vendorId;
-        activeShopUrlNotifier.value = shopUrl;
-
-        // Cleanly reset root navigator to DashboardScreen with zero orphaned route dependents
-        Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
-          MaterialPageRoute(
-            builder: (_) => DashboardScreen(
-              key: ValueKey('dashboard_$vendorId'),
-              vendorId: vendorId,
-              shopUrl: shopUrl,
-              showQrOnLoad: isFirstTime,
+        // Drive root navigation declaratively when hosted by PrintPulseVendorApp
+        // (avoids double-mounting DashboardScreen). Fall back to direct route push
+        // only when AuthScreen is mounted standalone (e.g., isolated widget tests).
+        final bool hasAppShell =
+            context.findAncestorWidgetOfExactType<PrintPulseVendorApp>() != null;
+        if (hasAppShell) {
+          activeShopUrlNotifier.value = shopUrl;
+          activeShowQrOnLoadNotifier.value = isFirstTime;
+          activeVendorIdNotifier.value = vendorId;
+        } else {
+          activeShopUrlNotifier.value = shopUrl;
+          activeShowQrOnLoadNotifier.value = false;
+          activeVendorIdNotifier.value = vendorId;
+          Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+            MaterialPageRoute(
+              builder: (_) => DashboardScreen(
+                key: ValueKey('dashboard_$vendorId'),
+                vendorId: vendorId,
+                shopUrl: shopUrl,
+                showQrOnLoad: isFirstTime,
+              ),
             ),
-          ),
-          (route) => false,
-        );
+            (route) => false,
+          );
+        }
       } else {
         String errorDetail = 'Authentication failed (${response.statusCode})';
         try {
@@ -202,13 +213,16 @@ class _AuthScreenState extends State<AuthScreen> {
         );
       }
     } catch (e) {
+      debugPrint('Auth sign-in error: $e');
       if (!mounted) return;
+      const friendlyMsg =
+          'Could not connect to the PrintPulse server. Please check your internet connection and try again.';
       setState(() {
-        _errorMessage = 'Connection error: ${e.toString()}';
+        _errorMessage = friendlyMsg;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to connect to backend: ${e.toString()}'),
+          content: const Text(friendlyMsg),
           backgroundColor: AppColors.dangerRed,
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),

@@ -14,7 +14,7 @@ python3 "$REPO_ROOT/scripts/sync_ip.py"
 
 MODE="${1:-all}"
 
-export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
 export PATH="$JAVA_HOME/bin:$PATH"
 
 case "$MODE" in

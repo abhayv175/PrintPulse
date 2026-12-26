@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -14,31 +15,62 @@ class NotificationService {
       FlutterLocalNotificationsPlugin();
 
   static AudioPlayer? _foregroundPlayer;
+  static StreamSubscription<RemoteMessage>? _fcmSubscription;
+  static Completer<void>? _initCompleter;
+  static int _initGeneration = 0;
   static bool _initialized = false;
+  static bool _channelInitialized = false;
   static int _notificationCounter = 1000;
   static final Map<String, int> _recentAlertTimestamps = <String, int>{};
 
   static int _generateNotificationId(String? payload, int? explicitId) {
     if (explicitId != null) return explicitId;
     if (payload != null && payload.trim().isNotEmpty) {
-      return payload.trim().hashCode.abs() % 2147483647;
+      // Deterministic FNV-1a 32-bit hash (stable across isolates & restarts)
+      int hash = 0x811c9dc5;
+      for (final codeUnit in payload.trim().codeUnits) {
+        hash ^= codeUnit;
+        hash = (hash * 0x01000193) & 0x7fffffff;
+      }
+      return hash;
     }
     return ++_notificationCounter;
   }
 
-  static bool shouldDeduplicate(String? payload) {
+  static String _normalizeEventType(String eventType) {
+    final normalized = eventType.trim().toLowerCase();
+    if (normalized == 'new_order' ||
+        normalized == 'order_paid' ||
+        normalized == 'paid') {
+      return 'order_paid';
+    }
+    if (normalized == 'pending_cash' ||
+        normalized == 'cash_at_counter' ||
+        normalized == 'cash_selected') {
+      return 'cash_selected';
+    }
+    if (normalized == 'upi_claimed' ||
+        normalized == 'paid_queued' ||
+        normalized == 'payment_claimed' ||
+        normalized == 'payment-claimed') {
+      return 'payment-claimed';
+    }
+    return normalized.isNotEmpty ? normalized : 'default';
+  }
+
+  static bool shouldDeduplicate(String? payload, {String eventType = 'default'}) {
     if (payload == null || payload.trim().isEmpty) return false;
-    final cleanId = payload.trim();
+    final cleanKey = '${payload.trim()}::${_normalizeEventType(eventType)}';
     final now = DateTime.now().millisecondsSinceEpoch;
     _recentAlertTimestamps.removeWhere((_, time) => now - time > 60000);
 
-    if (_recentAlertTimestamps.containsKey(cleanId)) {
-      final lastTime = _recentAlertTimestamps[cleanId]!;
+    if (_recentAlertTimestamps.containsKey(cleanKey)) {
+      final lastTime = _recentAlertTimestamps[cleanKey]!;
       if (now - lastTime < 4000) {
         return true;
       }
     }
-    _recentAlertTimestamps[cleanId] = now;
+    _recentAlertTimestamps[cleanKey] = now;
     return false;
   }
 
@@ -58,10 +90,50 @@ class NotificationService {
     enableVibration: true,
   );
 
+  /// Lightweight channel setup safe for headless background FCM isolates.
+  static Future<void> initializeForBackground() async {
+    if (_channelInitialized) return;
+    try {
+      const AndroidInitializationSettings androidSettings =
+          AndroidInitializationSettings('ic_notification');
+      const DarwinInitializationSettings iosSettings =
+          DarwinInitializationSettings(
+        requestAlertPermission: false,
+        requestBadgePermission: false,
+        requestSoundPermission: false,
+      );
+      await _notificationsPlugin.initialize(
+        settings: const InitializationSettings(
+          android: androidSettings,
+          iOS: iosSettings,
+        ),
+      );
+      if (!kIsWeb && Platform.isAndroid) {
+        final androidImplementation = _notificationsPlugin
+            .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin>();
+        if (androidImplementation != null) {
+          await androidImplementation
+              .createNotificationChannel(urgentJobsChannel);
+        }
+      }
+      _channelInitialized = true;
+    } catch (e) {
+      debugPrint('NotificationService background init error: $e');
+    }
+  }
+
   /// Initializes the local notifications plugin, registers the Android 13+ channel,
-  /// and requests POST_NOTIFICATIONS runtime permissions.
+  /// requests POST_NOTIFICATIONS runtime permissions, and attaches FCM listeners once.
   static Future<void> initialize() async {
     if (_initialized) return;
+    if (_initCompleter != null) {
+      return _initCompleter!.future;
+    }
+
+    final int initGen = ++_initGeneration;
+    final completer = Completer<void>();
+    _initCompleter = completer;
 
     try {
       const AndroidInitializationSettings androidSettings =
@@ -82,12 +154,13 @@ class NotificationService {
       await _notificationsPlugin.initialize(
         settings: initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse response) {
-          debugPrint(
-              'Notification clicked with payload: ${response.payload}');
+          if (kDebugMode) {
+            debugPrint(
+                'Notification clicked with payload: ${response.payload}');
+          }
         },
       );
 
-      // Create high-importance Android notification channel and request Android 13+ permission
       if (!kIsWeb && Platform.isAndroid) {
         try {
           final androidImplementation = _notificationsPlugin
@@ -107,54 +180,96 @@ class NotificationService {
         }
       }
 
+      if (initGen != _initGeneration) {
+        completer.complete();
+        return;
+      }
+      _channelInitialized = true;
       _initialized = true;
       debugPrint('NotificationService initialized with channel $channelId');
 
-      // Initialize Firebase & FCM listeners safely
       try {
         await Firebase.initializeApp();
-        await FirebaseMessaging.instance.setForegroundNotificationPresentationOptions(
-          alert: true,
+        if (initGen != _initGeneration) {
+          completer.complete();
+          return;
+        }
+        await FirebaseMessaging.instance
+            .setForegroundNotificationPresentationOptions(
+          alert: false,
           badge: true,
-          sound: true,
+          sound: false,
         );
 
-        FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-          debugPrint('FCM Foreground onMessage: ${message.data}');
-          final title = message.notification?.title ?? message.data['title'] ?? 'New Print Job';
-          final body = message.notification?.body ?? message.data['body'] ?? 'New order received';
+        if (initGen != _initGeneration) {
+          completer.complete();
+          return;
+        }
+        await _fcmSubscription?.cancel();
+        if (initGen != _initGeneration) {
+          completer.complete();
+          return;
+        }
+        _fcmSubscription =
+            FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+          final title = message.notification?.title ??
+              message.data['title'] ??
+              'New Print Job';
+          final body = message.notification?.body ??
+              message.data['body'] ??
+              'New order received';
           final payload = message.data['order_id'] ?? message.data['payload'];
+          final eventType =
+              message.data['event'] ?? message.data['status'] ?? 'fcm';
           alertNewJob(
             title: title,
             body: body,
             payload: payload,
+            eventType: eventType,
           );
         });
       } catch (fcmErr) {
         debugPrint('FCM initialization note: $fcmErr');
       }
+      completer.complete();
     } catch (e) {
       debugPrint('NotificationService initialize error: $e');
+      _initCompleter = null;
+      completer.complete();
     }
   }
 
-  /// Subscribes to vendor-specific FCM topic so background pushes wake up the device
+  /// Subscribes to normalized vendor-specific FCM topic so background pushes wake up the device.
   static Future<void> subscribeToVendorTopic(String vendorId) async {
     try {
-      final clean = vendorId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final clean = vendorId
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9_-]'), '_');
       if (clean.isNotEmpty) {
         await FirebaseMessaging.instance.subscribeToTopic('vendor-$clean');
-        await FirebaseMessaging.instance.subscribeToTopic('all_vendors');
-        debugPrint('Subscribed to FCM topic: vendor-$clean');
-        try {
-          final token = await FirebaseMessaging.instance.getToken();
-          debugPrint('FCM_DEVICE_TOKEN: $token');
-        } catch (e) {
-          debugPrint('Error getting FCM token: $e');
+        if (kDebugMode) {
+          debugPrint('Subscribed to FCM topic: vendor-$clean');
         }
       }
     } catch (e) {
       debugPrint('FCM subscribe topic note: $e');
+    }
+  }
+
+  /// Unsubscribes from the vendor FCM topics on sign-out to prevent cross-account leakage.
+  static Future<void> unsubscribeFromVendorTopic(String vendorId) async {
+    try {
+      final clean = vendorId
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9_-]'), '_');
+      if (clean.isNotEmpty) {
+        await FirebaseMessaging.instance.unsubscribeFromTopic('vendor-$clean');
+      }
+      await FirebaseMessaging.instance.unsubscribeFromTopic('all_vendors');
+    } catch (e) {
+      debugPrint('FCM unsubscribe topic note: $e');
     }
   }
 
@@ -206,9 +321,12 @@ class NotificationService {
     required String body,
     String? payload,
     int? notificationId,
+    bool isBackground = false,
   }) async {
     try {
-      if (!_initialized) {
+      if (isBackground) {
+        await initializeForBackground();
+      } else if (!_initialized) {
         await initialize();
       }
 
@@ -230,7 +348,7 @@ class NotificationService {
         icon: 'ic_notification',
         largeIcon: const DrawableResourceAndroidBitmap('app_icon'),
         category: AndroidNotificationCategory.event,
-        visibility: NotificationVisibility.public,
+        visibility: NotificationVisibility.private,
         channelShowBadge: true,
         tag: tag,
       );
@@ -263,16 +381,13 @@ class NotificationService {
   /// even while the vendor app is open in the foreground.
   static Future<void> playForegroundChime() async {
     try {
-      // Immediate tactile & system alert feedback
       try {
         HapticFeedback.heavyImpact().catchError((_) {});
         SystemSound.play(SystemSoundType.alert).catchError((_) {});
       } catch (_) {}
 
-      // Play via AudioPlayer with asset source fallback to synthesized SoundService WAV
       _foregroundPlayer ??= AudioPlayer();
 
-      // Route audio via notification/sonification stream so sound is audible even when media volume is muted
       try {
         await _foregroundPlayer!.setAudioContext(
           AudioContext(
@@ -294,7 +409,6 @@ class NotificationService {
         );
       } catch (_) {}
 
-      // Seek to beginning if already playing to avoid stopping sound during rapid event bursts
       if (_foregroundPlayer!.state == PlayerState.playing) {
         await _foregroundPlayer!.seek(Duration.zero);
       } else {
@@ -315,16 +429,16 @@ class NotificationService {
     }
   }
 
-  /// Combined helper: fires both heads-up banner and immediate foreground chime.
-  /// Automatically deduplicates event bursts for the same order across WebSocket and FCM.
+  /// Combined helper: fires heads-up banner and immediate foreground chime.
+  /// Automatically deduplicates event bursts for the same (orderId, eventType).
   static Future<void> alertNewJob({
     required String title,
     required String body,
     String? payload,
     int? notificationId,
+    String eventType = 'default',
   }) async {
-    if (shouldDeduplicate(payload)) {
-      debugPrint('NotificationService: deduplicated burst alert for order: $payload');
+    if (shouldDeduplicate(payload, eventType: eventType)) {
       return;
     }
 
@@ -341,6 +455,11 @@ class NotificationService {
 
   static void dispose() {
     try {
+      _initGeneration++;
+      _initialized = false;
+      _initCompleter = null;
+      _fcmSubscription?.cancel();
+      _fcmSubscription = null;
       _foregroundPlayer?.dispose();
       _foregroundPlayer = null;
     } catch (_) {}

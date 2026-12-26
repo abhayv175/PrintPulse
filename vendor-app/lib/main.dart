@@ -1,3 +1,4 @@
+import 'dart:ui';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import 'theme/theme_controller.dart';
 /// Enables declarative, clean root-level auth transitions with zero orphaned dependents.
 final ValueNotifier<String?> activeVendorIdNotifier = ValueNotifier<String?>(null);
 final ValueNotifier<String> activeShopUrlNotifier = ValueNotifier<String>('');
+final ValueNotifier<bool> activeShowQrOnLoadNotifier = ValueNotifier<bool>(false);
 
 /// Global root navigator key to ensure clean modal/route dismissal.
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
@@ -69,11 +71,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
 
-    // When the app is killed or in the background, Google Play Services
-    // automatically displays the heads-up alert banner if the payload has a 'notification' object.
-    // Posting a local notification here would cause a duplicate (double) banner.
     if (message.notification != null) {
-      debugPrint('FCM background: system already rendered notification banner.');
       return;
     }
 
@@ -84,6 +82,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       title: title,
       body: body,
       payload: payload,
+      isBackground: true,
     );
   } catch (e) {
     debugPrint('FCM background handler error: $e');
@@ -93,6 +92,15 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  FlutterError.onError = (FlutterErrorDetails details) {
+    FlutterError.presentError(details);
+    debugPrint('FlutterError: ${details.exceptionAsString()}');
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    debugPrint('Unhandled async error: $error');
+    return true;
+  };
+
   try {
     await Firebase.initializeApp();
     FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
@@ -100,13 +108,11 @@ void main() async {
     debugPrint('Firebase init note on startup: $e');
   }
 
-  // Hide the bottom system gesture/navigation bar while keeping the top status bar visible
   await SystemChrome.setEnabledSystemUIMode(
     SystemUiMode.manual,
     overlays: [SystemUiOverlay.top],
   );
 
-  // Automatically re-hide the bottom system gesture bar after 2 seconds if temporarily revealed by user swipe
   SystemChrome.setSystemUIChangeCallback((systemOverlaysAreVisible) async {
     if (systemOverlaysAreVisible) {
       await Future.delayed(const Duration(seconds: 2));
@@ -123,35 +129,29 @@ void main() async {
 
   activeVendorIdNotifier.value = savedVendorId;
   activeShopUrlNotifier.value = savedShopUrl;
+  activeShowQrOnLoadNotifier.value = false;
 
-  // Initialize notifications on boot
   NotificationService.initialize();
 
-  runApp(PrintPulseVendorApp(
-    initialVendorId: savedVendorId,
-    initialShopUrl: savedShopUrl,
-  ));
+  runApp(const PrintPulseVendorApp());
 }
 
 class PrintPulseVendorApp extends StatelessWidget {
-  final String? initialVendorId;
-  final String initialShopUrl;
-
-  const PrintPulseVendorApp({
-    super.key,
-    this.initialVendorId,
-    this.initialShopUrl = '',
-  });
+  const PrintPulseVendorApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([globalThemeController, activeVendorIdNotifier]),
+      listenable: Listenable.merge([
+        globalThemeController,
+        activeVendorIdNotifier,
+        activeShopUrlNotifier,
+        activeShowQrOnLoadNotifier,
+      ]),
       builder: (context, _) {
-        final currentVendorId = activeVendorIdNotifier.value ?? initialVendorId;
-        final currentShopUrl = activeShopUrlNotifier.value.isNotEmpty
-            ? activeShopUrlNotifier.value
-            : initialShopUrl;
+        final currentVendorId = activeVendorIdNotifier.value;
+        final currentShopUrl = activeShopUrlNotifier.value;
+        final showQrOnLoad = activeShowQrOnLoadNotifier.value;
         final bool isAuthenticated =
             currentVendorId != null && currentVendorId.isNotEmpty;
 
@@ -169,6 +169,7 @@ class PrintPulseVendorApp extends StatelessWidget {
                   key: ValueKey('dashboard_$currentVendorId'),
                   vendorId: currentVendorId,
                   shopUrl: currentShopUrl,
+                  showQrOnLoad: showQrOnLoad,
                 )
               : const AuthScreen(key: ValueKey('auth_screen')),
         );

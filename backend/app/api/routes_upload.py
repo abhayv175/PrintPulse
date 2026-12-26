@@ -1,16 +1,20 @@
+import asyncio
 import io
 import json
+import logging
+import math
 import mimetypes
 import os
+import re
 import shutil
 import tempfile
-import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Dict, List, Optional
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
+from typing import Dict, List, Optional, Tuple
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pypdf import PdfReader, PdfWriter
 import pymupdf
 from app.core.network import get_base_url
@@ -18,19 +22,230 @@ from app.core.pricing import build_upi_uri, compute_order_amount
 from app.core.pdf_processor import build_print_ready_pdf, parse_page_range
 from app.api.routes_vendor import get_vendor_profile, manager
 
+logger = logging.getLogger("printpulse.upload")
 router = APIRouter()
+
+# PyMuPDF is not thread-safe; serialize all PDF rendering/assembly onto one dedicated worker.
+_PDF_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="printpulse-pdf")
+
+
+async def _run_pdf_task(fn, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_PDF_EXECUTOR, lambda: fn(*args, **kwargs))
+
+
+def _extract_doc_id_from_filename(order_id: str, filepath: str) -> Optional[str]:
+    fname = os.path.basename(filepath)
+    prefix = f"{order_id}_"
+    if fname.startswith(prefix):
+        stem = os.path.splitext(fname[len(prefix):])[0]
+        return stem or None
+    return None
 
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 DEFAULT_HOST_URL = get_base_url()
 
+MAX_FILES_PER_ORDER = 10
+MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB per file
+MAX_PDF_PAGES = 200
+MAX_COPIES = 100
+Image.MAX_IMAGE_PIXELS = 40_000_000
+ORDER_ID_REGEX = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 # Persistent SQLite-backed order store (replaces legacy orders_store.json)
-from app.core.db import ORDERS, save_orders_to_disk
+from app.core.db import ORDERS, normalize_vendor_id, save_orders_to_disk, transition_order_status
+
+
+def _is_safe_subpath(base_dir: str, candidate: str) -> bool:
+    try:
+        base_real = os.path.realpath(base_dir)
+        cand_real = os.path.realpath(candidate)
+        return os.path.commonpath([base_real, cand_real]) == base_real
+    except (ValueError, OSError):
+        return False
+
+
+def _detect_magic_format(header: bytes) -> Optional[Tuple[str, str]]:
+    """Returns (canonical_ext, canonical_mime) from magic bytes, or None if disallowed."""
+    if header.startswith(b"%PDF-"):
+        return ".pdf", "application/pdf"
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    return None
+
+
+def _save_validated_upload(
+    upload_file: UploadFile,
+    dest_dir: str,
+    stem: str,
+    allow_webp: bool = False,
+) -> Tuple[str, str, str]:
+    """
+    Streams an uploaded file with size cap, validates magic bytes (never trusting client
+    Content-Type or extension), verifies image integrity, and saves as {stem}{canonical_ext}.
+    Returns (filepath, canonical_ext, canonical_mime).
+    """
+    head = upload_file.file.read(16)
+    detected = _detect_magic_format(head)
+    if detected is None or (detected[0] == ".webp" and not allow_webp):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Unsupported file content for '{upload_file.filename}'. Only valid PDF, JPG, and PNG files are allowed.",
+        )
+
+    canonical_ext, canonical_mime = detected
+    dest_filename = f"{stem}{canonical_ext}"
+    dest_path = os.path.join(dest_dir, dest_filename)
+    if not _is_safe_subpath(dest_dir, dest_path):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid upload destination path.",
+        )
+
+    written = len(head)
+    try:
+        with open(dest_path, "wb") as out:
+            if head:
+                out.write(head)
+            while True:
+                chunk = upload_file.file.read(65536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File '{upload_file.filename}' exceeds the 25 MB limit.",
+                    )
+                out.write(chunk)
+        if canonical_ext != ".pdf":
+            try:
+                with Image.open(dest_path) as img:
+                    img.verify()
+            except Image.DecompressionBombError:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Image '{upload_file.filename}' exceeds maximum allowed resolution.",
+                )
+            except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Corrupted or invalid image '{upload_file.filename}'.",
+                )
+    except HTTPException:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise
+    except Exception:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        logger.exception("Failed saving uploaded file '%s'", upload_file.filename)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to save '{upload_file.filename}'.",
+        )
+
+    return dest_path, canonical_ext, canonical_mime
+
+
+def _cleanup_paths(paths: List[str]) -> None:
+    for path in paths:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _parse_safe_int(val, fallback: int, label: str, min_val: int = 1, max_val: int = MAX_COPIES) -> int:
+    if val is None or val == "":
+        return fallback
+    if isinstance(val, bool):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label}: expected an integer.",
+        )
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label}: expected an integer.",
+        )
+    try:
+        parsed = int(val)
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label}: expected an integer.",
+        )
+    if parsed < min_val or parsed > max_val:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must be between {min_val} and {max_val}.",
+        )
+    return parsed
+
+
+# Bounded set of recently cancelled order IDs so disk-only orders cancelled mid-assembly return HTTP 410.
+_CANCELLED_ORDER_IDS: dict = {}
+_MAX_CANCELLED_TRACKED = 2048
+
+
+def _mark_order_cancelled(order_id: str) -> None:
+    if not order_id:
+        return
+    _CANCELLED_ORDER_IDS.pop(order_id, None)
+    _CANCELLED_ORDER_IDS[order_id] = True
+    while len(_CANCELLED_ORDER_IDS) > _MAX_CANCELLED_TRACKED:
+        _CANCELLED_ORDER_IDS.pop(next(iter(_CANCELLED_ORDER_IDS)), None)
+
+
+def _order_has_source_files(order: dict) -> bool:
+    for f in (order.get("files") or []):
+        if f and isinstance(f, str) and os.path.isfile(f):
+            return True
+    order_vendor_id = normalize_vendor_id(order.get("vendor_id", ""))
+    for doc in (order.get("documents") or []):
+        if not isinstance(doc, dict):
+            continue
+        staged_path = doc.get("staged_path")
+        if staged_path and isinstance(staged_path, str) and os.path.isfile(staged_path):
+            return True
+        staged_file = os.path.basename(str(doc.get("staged_file", "")))
+        if staged_file:
+            cand = os.path.join(UPLOAD_DIR, order_vendor_id, staged_file)
+            if _is_safe_subpath(UPLOAD_DIR, cand) and os.path.isfile(cand):
+                return True
+            alt = os.path.join(UPLOAD_DIR, staged_file)
+            if _is_safe_subpath(UPLOAD_DIR, alt) and os.path.isfile(alt):
+                return True
+    return False
+
+
+def _is_order_cancelled_or_gone(clean_order_id: str, had_stored_order: bool) -> bool:
+    if clean_order_id in _CANCELLED_ORDER_IDS:
+        return True
+    fresh_order = ORDERS.get(clean_order_id)
+    if had_stored_order and fresh_order is None:
+        return True
+    if not fresh_order:
+        return False
+    fresh_status = str(fresh_order.get("status") or "").lower()
+    if fresh_status in ("cancelled", "rejected"):
+        return True
+    if fresh_status == "completed" and not _order_has_source_files(fresh_order):
+        return True
+    return False
 
 
 @router.post("/batch-upload")
 async def batch_upload_documents(
+    request: Request,
     vendor_id: str = Form(...),
     files: List[UploadFile] = File(...),
     copies: int = Form(default=1),
@@ -45,19 +260,29 @@ async def batch_upload_documents(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No files selected.",
         )
+    if len(files) > MAX_FILES_PER_ORDER:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Maximum {MAX_FILES_PER_ORDER} files allowed per order.",
+        )
+    copies = _parse_safe_int(copies, 1, "copies", 1, MAX_COPIES)
 
     # Parse optional per-document copies/color overrides from customer portal
     parsed_configs: List[dict] = []
     if items_config:
         try:
             loaded = json.loads(items_config)
-            if isinstance(loaded, list):
-                parsed_configs = loaded
-        except Exception:
-            parsed_configs = []
+            if not isinstance(loaded, list):
+                raise ValueError("items_config must be a list")
+            parsed_configs = loaded
+        except (ValueError, TypeError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid items_config JSON.",
+            )
 
-    # Sanitize vendor_id to prevent directory traversal
-    clean_vendor_id = os.path.basename(vendor_id.strip())
+    # Sanitize and normalize vendor_id consistently with Google Auth slug generation
+    clean_vendor_id = normalize_vendor_id(vendor_id)
     if not clean_vendor_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -65,14 +290,19 @@ async def batch_upload_documents(
         )
 
     vendor_upload_dir = os.path.join(UPLOAD_DIR, clean_vendor_id)
+    if not _is_safe_subpath(UPLOAD_DIR, vendor_upload_dir):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid vendor ID.",
+        )
     os.makedirs(vendor_upload_dir, exist_ok=True)
 
     vendor = get_vendor_profile(clean_vendor_id)
     bw_price = float(vendor.get("bw_price", 2.0))
     color_price = float(vendor.get("color_price", 10.0))
+    base_url = get_base_url(request)
 
-    order_id = f"ORD-{uuid.uuid4().hex[:6].upper()}"
-    allowed_types = ["application/pdf", "image/jpeg", "image/png"]
+    order_id = f"ORD-{uuid.uuid4().hex[:12].upper()}"
     processed_files = []
     saved_filepaths = []
 
@@ -80,56 +310,73 @@ async def batch_upload_documents(
         if not file.filename:
             continue
 
-        if file.content_type not in allowed_types:
-            # Clean up previously saved files in this batch before failing
-            for path in saved_filepaths:
-                if os.path.exists(path):
-                    os.remove(path)
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail=f"Unsupported file type: '{file.filename}'. Only PDF, JPG, and PNG are allowed.",
-            )
-
         doc_id = str(uuid.uuid4())
-        file_ext = os.path.splitext(file.filename)[1].lower()
-        # Staged files follow {order_id}_{doc_id}{file_ext} format
-        staged_filename = f"{order_id}_{doc_id}{file_ext}"
-        staged_filepath = os.path.join(vendor_upload_dir, staged_filename)
-
-        # Stream file to disk in vendor-isolated directory
+        stem = f"{order_id}_{doc_id}"
+        upload_task = asyncio.create_task(
+            asyncio.to_thread(_save_validated_upload, file, vendor_upload_dir, stem, True)
+        )
         try:
-            with open(staged_filepath, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
+            staged_filepath, file_ext, canonical_mime = await asyncio.shield(upload_task)
             saved_filepaths.append(staged_filepath)
-        except Exception as exc:
-            for path in saved_filepaths:
-                if os.path.exists(path):
-                    os.remove(path)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to save '{file.filename}': {str(exc)}",
-            )
+        except asyncio.CancelledError:
+            while not upload_task.done():
+                try:
+                    await asyncio.shield(upload_task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not upload_task.cancelled():
+                try:
+                    res = upload_task.result()
+                    if res and res[0]:
+                        saved_filepaths.append(res[0])
+                except Exception:
+                    pass
+            _cleanup_paths(saved_filepaths)
+            raise
+        except HTTPException:
+            _cleanup_paths(saved_filepaths)
+            raise
+
+        staged_filename = os.path.basename(staged_filepath)
 
         # Compute page count (1 for images, actual count for PDFs)
         total_pages = 1
-        if file.content_type == "application/pdf":
+        if canonical_mime == "application/pdf":
             try:
-                reader = PdfReader(staged_filepath)
-                total_pages = len(reader.pages)
+                def _count_pdf_pages(path: str) -> int:
+                    with open(path, "rb") as pf:
+                        reader = PdfReader(pf)
+                        return len(reader.pages)
+                total_pages = await asyncio.to_thread(_count_pdf_pages, staged_filepath)
                 if total_pages == 0:
                     raise ValueError("PDF has 0 pages.")
-            except Exception as exc:
-                for path in saved_filepaths:
-                    if os.path.exists(path):
-                        os.remove(path)
+                if total_pages > MAX_PDF_PAGES:
+                    _cleanup_paths(saved_filepaths)
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"PDF '{file.filename}' has {total_pages} pages (max {MAX_PDF_PAGES}).",
+                    )
+            except asyncio.CancelledError:
+                _cleanup_paths(saved_filepaths)
+                raise
+            except HTTPException:
+                raise
+            except Exception:
+                _cleanup_paths(saved_filepaths)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"Corrupted or invalid PDF '{file.filename}': {str(exc)}",
+                    detail=f"Corrupted or invalid PDF '{file.filename}'.",
                 )
 
         # Calculate individual item pricing (honor per-item config when supplied)
         item_cfg = parsed_configs[idx] if idx < len(parsed_configs) and isinstance(parsed_configs[idx], dict) else {}
-        item_copies = int(item_cfg.get("copies", copies) or copies)
+        try:
+            item_copies = _parse_safe_int(item_cfg.get("copies", copies), copies, "copies", 1, MAX_COPIES)
+        except HTTPException:
+            _cleanup_paths(saved_filepaths)
+            raise
         item_is_color = bool(item_cfg.get("is_color", is_color))
         item_page_range = str(item_cfg.get("page_range", page_range or "all")).strip() or "all"
         default_orient = (orientation or "portrait").strip().lower()
@@ -138,13 +385,12 @@ async def batch_upload_documents(
         item_orientation = str(item_cfg.get("orientation", default_orient)).strip().lower()
         if item_orientation not in ("portrait", "landscape"):
             item_orientation = default_orient
-        effective_pages = (
-            len(parse_page_range(item_page_range, total_pages))
-            if file.content_type == "application/pdf"
-            else 1
-        )
-
         try:
+            effective_pages = (
+                len(parse_page_range(item_page_range, total_pages))
+                if canonical_mime == "application/pdf"
+                else 1
+            )
             pricing = compute_order_amount(
                 pages=effective_pages,
                 copies=item_copies,
@@ -153,9 +399,7 @@ async def batch_upload_documents(
                 color_rate=color_price,
             )
         except ValueError as exc:
-            for path in saved_filepaths:
-                if os.path.exists(path):
-                    os.remove(path)
+            _cleanup_paths(saved_filepaths)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             )
@@ -165,10 +409,10 @@ async def batch_upload_documents(
         processed_files.append(
             {
                 "doc_id": doc_id,
-                "original_filename": file.filename,
+                "original_filename": os.path.basename(file.filename),
                 "staged_file": staged_filename,
                 "staged_path": f"/uploads/{clean_vendor_id}/{staged_filename}",
-                "download_url": f"{DEFAULT_HOST_URL}/api/documents/{order_id}/download?doc_id={doc_id}",
+                "download_url": f"{base_url}/api/documents/{order_id}/download?doc_id={doc_id}",
                 "pages": pricing.pages,
                 "copies": pricing.copies,
                 "is_color": pricing.is_color,
@@ -178,6 +422,13 @@ async def batch_upload_documents(
                 "total_amount": pricing.total_amount,
                 "size_kb": file_size_kb,
             }
+        )
+
+    if not processed_files:
+        _cleanup_paths(saved_filepaths)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid files were uploaded.",
         )
 
     total_amount = round(sum(item["total_amount"] for item in processed_files), 2)
@@ -192,14 +443,20 @@ async def batch_upload_documents(
     if primary_orientation not in ("portrait", "landscape"):
         primary_orientation = "portrait"
     transaction_ref = f"TXN_{order_id}"
-    vendor = get_vendor_profile(clean_vendor_id)
-    upi_uri = build_upi_uri(
-        vendor_vpa=vendor["upi_id"],
-        vendor_name=vendor["vendor_name"],
-        total_amount=total_amount,
-        order_id=order_id,
-        transaction_ref=transaction_ref,
-    )
+    try:
+        upi_uri = build_upi_uri(
+            vendor_vpa=vendor["upi_id"],
+            vendor_name=vendor["vendor_name"],
+            total_amount=total_amount,
+            order_id=order_id,
+            transaction_ref=transaction_ref,
+        )
+    except ValueError as exc:
+        _cleanup_paths(saved_filepaths)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
 
     auto_delete_flag = False
     if auto_delete_after_print is not None:
@@ -222,8 +479,8 @@ async def batch_upload_documents(
         "page_range": (page_range or "all").strip() or "all",
         "orientation": primary_orientation,
         "auto_delete_after_print": auto_delete_flag,
-        "download_url": f"{DEFAULT_HOST_URL}/api/documents/{order_id}/download",
-        "print_ready_url": f"{DEFAULT_HOST_URL}/api/documents/{order_id}/print-ready",
+        "download_url": f"{base_url}/api/documents/{order_id}/download",
+        "print_ready_url": f"{base_url}/api/documents/{order_id}/print-ready",
         "transaction_ref": transaction_ref,
         "upi_uri": upi_uri,
         "created_at": datetime.now(),
@@ -244,8 +501,8 @@ async def batch_upload_documents(
         "page_range": (page_range or "all").strip() or "all",
         "orientation": primary_orientation,
         "auto_delete_after_print": auto_delete_flag,
-        "download_url": f"{DEFAULT_HOST_URL}/api/documents/{order_id}/download",
-        "print_ready_url": f"{DEFAULT_HOST_URL}/api/documents/{order_id}/print-ready",
+        "download_url": f"{base_url}/api/documents/{order_id}/download",
+        "print_ready_url": f"{base_url}/api/documents/{order_id}/print-ready",
         "transaction_ref": transaction_ref,
         "upi_uri": upi_uri,
         "status": "awaiting_payment",
@@ -257,18 +514,22 @@ async def batch_upload_documents(
 def delete_order_files(order_id: str, order: Optional[dict] = None) -> List[str]:
     """
     Permanently deletes all staged files and compiled artifacts associated with an order
-    matching {order_id}_* or {order_id}.* or paths in order['files'] from disk.
-    Guarantees near-zero disk usage on completed or cancelled orders.
+    matching {order_id}_* or {order_id}.* or paths in order['files'] inside UPLOAD_DIR.
     """
+    clean_order_id = os.path.basename(str(order_id or "").strip())
+    if not clean_order_id or not ORDER_ID_REGEX.match(clean_order_id):
+        return []
     deleted_files = []
-    if not order and order_id in ORDERS:
-        order = ORDERS.get(order_id)
+    if not order and clean_order_id in ORDERS:
+        order = ORDERS.get(clean_order_id)
 
-    # 1. Clean tracked files from order dictionary
+    # 1. Clean tracked files from order dictionary (strictly inside UPLOAD_DIR)
     if order:
         for filepath in order.get("files", []):
+            if not filepath or not _is_safe_subpath(UPLOAD_DIR, filepath):
+                continue
             try:
-                if os.path.exists(filepath):
+                if os.path.isfile(filepath):
                     os.remove(filepath)
                     deleted_files.append(os.path.basename(filepath))
             except (FileNotFoundError, OSError):
@@ -278,10 +539,12 @@ def delete_order_files(order_id: str, order: Optional[dict] = None) -> List[str]
     if os.path.exists(UPLOAD_DIR):
         for v_dir_name in os.listdir(UPLOAD_DIR):
             v_dir = os.path.join(UPLOAD_DIR, v_dir_name)
-            if os.path.isdir(v_dir):
+            if os.path.isdir(v_dir) and _is_safe_subpath(UPLOAD_DIR, v_dir):
                 for fname in os.listdir(v_dir):
-                    if fname.startswith(f"{order_id}_") or fname.startswith(f"{order_id}."):
+                    if fname.startswith(f"{clean_order_id}_") or fname.startswith(f"{clean_order_id}."):
                         fpath = os.path.join(v_dir, fname)
+                        if not _is_safe_subpath(UPLOAD_DIR, fpath):
+                            continue
                         try:
                             os.remove(fpath)
                             if fname not in deleted_files:
@@ -298,19 +561,53 @@ async def cancel_order(order_id: str):
     Cancels an order, marks cart_invalidated=True, and permanently deletes order-related files matching {order_id}_* from disk.
     Broadcasts the cancellation event to the vendor's active WebSocket connection.
     """
-    order = ORDERS.get(order_id)
+    clean_order_id = os.path.basename(str(order_id or "").strip())
+    if not ORDER_ID_REGEX.match(clean_order_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid order ID format.",
+        )
+
+    order = ORDERS.get(clean_order_id)
     vendor_id = order.get("vendor_id") if order else None
-    deleted_files = delete_order_files(order_id, order)
+    deleted_files = []
     if order:
-        order["status"] = "cancelled"
-        order["cart_invalidated"] = True
-        save_orders_to_disk()
+        updated, err = transition_order_status(
+            clean_order_id, "cancelled", {"cart_invalidated": True}
+        )
+        if err == "invalid_transition":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Order '{clean_order_id}' cannot be cancelled from its current state.",
+            )
+        if err == "terminal_state":
+            fresh = ORDERS.get(clean_order_id)
+            fresh_status = str((fresh or {}).get("status") or "").lower()
+            if fresh_status == "completed":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Order '{clean_order_id}' is already completed and cannot be cancelled.",
+                )
+            if fresh_status == "rejected":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Order '{clean_order_id}' is already rejected and cannot be cancelled.",
+                )
+            if fresh:
+                order = fresh
+        elif updated:
+            order = updated
+        deleted_files = delete_order_files(clean_order_id, order)
+    else:
+        deleted_files = delete_order_files(clean_order_id, None)
 
     if not order and not deleted_files:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Order '{order_id}' not found.",
+            detail=f"Order '{clean_order_id}' not found.",
         )
+
+    _mark_order_cancelled(clean_order_id)
 
     # Notify vendor WebSocket about cancellation
     if vendor_id:
@@ -319,9 +616,9 @@ async def cancel_order(order_id: str):
                 vendor_id,
                 {
                     "event": "ORDER_CANCELLED",
-                    "order_id": order_id,
+                    "order_id": clean_order_id,
                     "vendor_id": vendor_id,
-                    "message": f"Order {order_id} was cancelled and files matching {order_id}_* were removed.",
+                    "message": f"Order {clean_order_id} was cancelled and staged files were removed.",
                 },
             )
         except Exception:
@@ -329,63 +626,68 @@ async def cancel_order(order_id: str):
 
     return {
         "status": "cancelled",
-        "order_id": order_id,
+        "order_id": clean_order_id,
         "vendor_id": vendor_id,
         "deleted_files": deleted_files,
-        "message": f"Order '{order_id}' has been cancelled and staged files matching '{order_id}_*' were deleted.",
+        "message": f"Order '{clean_order_id}' has been cancelled and staged files were deleted.",
     }
 
 
 def _collect_order_print_entries(order_id: str) -> tuple:
     """Resolves staged filepaths and metadata for `order_id` from memory or disk."""
     clean_order_id = os.path.basename(order_id.strip())
+    if not ORDER_ID_REGEX.match(clean_order_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid order ID format.",
+        )
     order = ORDERS.get(clean_order_id)
     document_entries = []
 
     if order:
-        if order.get("status") == "cancelled":
+        curr_status = str(order.get("status") or "").lower()
+        if curr_status in ("cancelled", "rejected"):
             raise HTTPException(
                 status_code=status.HTTP_410_GONE,
-                detail=f"Order '{clean_order_id}' was cancelled.",
+                detail=f"Order '{clean_order_id}' was {curr_status}.",
             )
 
-        order_vendor_id = order.get("vendor_id", "")
+        order_vendor_id = normalize_vendor_id(order.get("vendor_id", ""))
         order_color_mode = order.get("color_mode", "bw")
         order_copies = int(order.get("copies") or 1)
         order_page_range = order.get("page_range") or "all"
         order_orientation = (order.get("orientation") or "portrait").strip().lower()
 
         for doc in order.get("documents", []):
-            staged_file = doc.get("staged_file", "")
+            staged_file = os.path.basename(str(doc.get("staged_file", "")))
+            if not staged_file:
+                continue
             fpath = os.path.join(UPLOAD_DIR, order_vendor_id, staged_file)
-            if not os.path.exists(fpath):
+            if not _is_safe_subpath(UPLOAD_DIR, fpath) or not os.path.exists(fpath):
                 alt_path = os.path.join(UPLOAD_DIR, staged_file)
-                if os.path.exists(alt_path):
+                if _is_safe_subpath(UPLOAD_DIR, alt_path) and os.path.exists(alt_path):
                     fpath = alt_path
             if not os.path.exists(fpath):
                 v_dir = os.path.join(UPLOAD_DIR, order_vendor_id)
-                if os.path.exists(v_dir):
+                if os.path.isdir(v_dir) and _is_safe_subpath(UPLOAD_DIR, v_dir):
                     for fn in sorted(os.listdir(v_dir)):
                         if (
                             fn == staged_file
                             or fn.endswith(f"_{staged_file}")
                             or (doc.get("doc_id") and doc["doc_id"] in fn)
                         ):
-                            fpath = os.path.join(v_dir, fn)
-                            break
-            if os.path.exists(fpath):
+                            cand = os.path.join(v_dir, fn)
+                            if _is_safe_subpath(UPLOAD_DIR, cand):
+                                fpath = cand
+                                break
+            if _is_safe_subpath(UPLOAD_DIR, fpath) and os.path.isfile(fpath):
+                doc_is_color = bool(doc.get("is_color", False)) if "is_color" in doc else (order_color_mode == "color")
                 document_entries.append(
                     {
                         "filepath": fpath,
-                        "copies": int(doc.get("copies") or order_copies or 1),
-                        "is_color": bool(doc.get("is_color", False))
-                        or (order_color_mode == "color"),
-                        "color_mode": "color"
-                        if (
-                            bool(doc.get("is_color", False))
-                            or (order_color_mode == "color")
-                        )
-                        else "bw",
+                        "copies": max(1, min(MAX_COPIES, int(doc.get("copies") or order_copies or 1))),
+                        "is_color": doc_is_color,
+                        "color_mode": "color" if doc_is_color else "bw",
                         "page_range": doc.get("page_range") or order_page_range,
                         "orientation": (doc.get("orientation") or order_orientation or "portrait").strip().lower(),
                         "doc_id": doc.get("doc_id"),
@@ -394,32 +696,42 @@ def _collect_order_print_entries(order_id: str) -> tuple:
                 )
 
         if not document_entries and order.get("files"):
-            for fpath in order["files"]:
-                if os.path.exists(fpath):
+            order_files = list(order["files"])
+            per_file_copies = max(1, min(MAX_COPIES, order_copies)) if len(order_files) == 1 else 1
+            for fpath in order_files:
+                if _is_safe_subpath(UPLOAD_DIR, fpath) and os.path.isfile(fpath):
                     document_entries.append(
                         {
                             "filepath": fpath,
-                            "copies": order_copies,
+                            "copies": per_file_copies,
                             "is_color": order_color_mode.lower() == "color",
                             "color_mode": order_color_mode.lower(),
                             "page_range": order_page_range,
                             "orientation": order_orientation,
+                            "doc_id": _extract_doc_id_from_filename(clean_order_id, fpath),
                         }
                     )
 
         if document_entries:
             return document_entries, order_color_mode, order_copies, order_page_range, order_orientation
+        if curr_status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Source files for completed order '{clean_order_id}' were removed.",
+            )
 
     # Fallback: scan UPLOAD_DIR for files matching {order_id}_*
     matching_files = []
     if clean_order_id and os.path.exists(UPLOAD_DIR):
         for entry_name in sorted(os.listdir(UPLOAD_DIR)):
             vpath = os.path.join(UPLOAD_DIR, entry_name)
-            if os.path.isdir(vpath):
+            if os.path.isdir(vpath) and _is_safe_subpath(UPLOAD_DIR, vpath):
                 for fname in sorted(os.listdir(vpath)):
                     if fname.startswith(f"{clean_order_id}_"):
-                        matching_files.append(os.path.join(vpath, fname))
-            elif entry_name.startswith(f"{clean_order_id}_"):
+                        cand = os.path.join(vpath, fname)
+                        if _is_safe_subpath(UPLOAD_DIR, cand):
+                            matching_files.append(cand)
+            elif entry_name.startswith(f"{clean_order_id}_") and _is_safe_subpath(UPLOAD_DIR, vpath):
                 matching_files.append(vpath)
 
     fallback_color = "bw"
@@ -429,22 +741,20 @@ def _collect_order_print_entries(order_id: str) -> tuple:
     if order:
         fallback_color = order.get("color_mode", "bw")
         fallback_orientation = (order.get("orientation") or "portrait").strip().lower()
-        total_p = int(order.get("total_pages") or order.get("pages") or 0)
-        if total_p > 0 and len(matching_files) > 0:
-            fallback_copies = max(1, total_p // len(matching_files))
-        else:
-            fallback_copies = int(order.get("copies") or 1)
+        fallback_copies = max(1, min(MAX_COPIES, int(order.get("copies") or 1)))
         fallback_page_range = order.get("page_range") or "all"
 
+    per_fallback_copies = fallback_copies if len(matching_files) == 1 else 1
     for fpath in matching_files:
         document_entries.append(
             {
                 "filepath": fpath,
-                "copies": fallback_copies,
+                "copies": per_fallback_copies,
                 "is_color": fallback_color.lower() == "color",
                 "color_mode": fallback_color.lower(),
                 "page_range": fallback_page_range,
                 "orientation": fallback_orientation,
+                "doc_id": _extract_doc_id_from_filename(clean_order_id, fpath),
             }
         )
 
@@ -471,7 +781,9 @@ def assemble_order_pdf(
     for entry in document_entries:
         fpath = entry.get("filepath", "")
         if not fpath or not os.path.exists(fpath):
-            continue
+            raise FileNotFoundError(
+                "One or more staged files were removed before PDF assembly completed."
+            )
 
         item_copies = max(1, int(entry.get("copies") or default_copies or 1))
         item_color_mode = (
@@ -536,41 +848,40 @@ def assemble_order_pdf(
                 img_bytes = img_buf.getvalue()
 
                 # Embed centered onto fixed standard A4 PDF page
-                doc = pymupdf.open()
-                page = doc.new_page(width=page_w, height=page_h)
-                content_rect = pymupdf.Rect(x, y, x + draw_w, y + draw_h)
-                page.insert_image(
-                    content_rect, stream=img_bytes, keep_proportion=True
-                )
-                pdf_bytes = doc.tobytes()
-                doc.close()
+                with pymupdf.open() as doc:
+                    page = doc.new_page(width=page_w, height=page_h)
+                    content_rect = pymupdf.Rect(x, y, x + draw_w, y + draw_h)
+                    page.insert_image(
+                        content_rect, stream=img_bytes, keep_proportion=True
+                    )
+                    pdf_bytes = doc.tobytes()
 
                 reader = PdfReader(io.BytesIO(pdf_bytes))
                 item_pages = list(reader.pages)
 
         elif ext == ".pdf":
             if not is_bw:
-                reader = PdfReader(fpath)
+                with open(fpath, "rb") as pf:
+                    raw_pdf = pf.read()
+                reader = PdfReader(io.BytesIO(raw_pdf))
                 indices = parse_page_range(page_range, len(reader.pages))
                 item_pages = [reader.pages[i] for i in indices]
             else:
-                doc = pymupdf.open(fpath)
-                indices = parse_page_range(page_range, len(doc))
-                out_doc = pymupdf.open()
-                for idx in indices:
-                    src_page = doc[idx]
-                    pix = src_page.get_pixmap(colorspace=pymupdf.csGRAY, dpi=200)
-                    new_p = out_doc.new_page(
-                        width=src_page.rect.width, height=src_page.rect.height
-                    )
-                    new_p.insert_image(
-                        new_p.rect,
-                        stream=pix.tobytes("png"),
-                        keep_proportion=True,
-                    )
-                doc.close()
-                pdf_bytes = out_doc.tobytes()
-                out_doc.close()
+                with pymupdf.open(fpath) as doc:
+                    indices = parse_page_range(page_range, len(doc))
+                    with pymupdf.open() as out_doc:
+                        for idx in indices:
+                            src_page = doc[idx]
+                            pix = src_page.get_pixmap(colorspace=pymupdf.csGRAY, dpi=200)
+                            new_p = out_doc.new_page(
+                                width=src_page.rect.width, height=src_page.rect.height
+                            )
+                            new_p.insert_image(
+                                new_p.rect,
+                                stream=pix.tobytes("png"),
+                                keep_proportion=True,
+                            )
+                        pdf_bytes = out_doc.tobytes()
                 reader = PdfReader(io.BytesIO(pdf_bytes))
                 item_pages = list(reader.pages)
         else:
@@ -598,6 +909,7 @@ async def download_order_document(order_id: str, doc_id: Optional[str] = None):
     Streams back the merged PDF as StreamingResponse.
     """
     clean_order_id = os.path.basename(order_id.strip())
+    had_stored_order = ORDERS.get(clean_order_id) is not None
     try:
         (
             document_entries,
@@ -614,21 +926,28 @@ async def download_order_document(order_id: str, doc_id: Optional[str] = None):
             )
 
         if doc_id:
-            filtered = [
-                d
-                for d in document_entries
-                if d.get("doc_id") == doc_id or doc_id in d.get("filepath", "")
-            ]
-            if filtered:
-                document_entries = filtered
+            filtered = [d for d in document_entries if d.get("doc_id") == doc_id]
+            if not filtered:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Document '{doc_id}' not found in order '{clean_order_id}'.",
+                )
+            document_entries = filtered
 
-        pdf_bytes = assemble_order_pdf(
+        pdf_bytes = await _run_pdf_task(
+            assemble_order_pdf,
             document_entries=document_entries,
             order_id=clean_order_id,
             default_color_mode=order_color_mode,
             default_copies=order_copies,
             default_orientation=order_orientation,
         )
+        # Re-check order wasn't cancelled or purged mid-assembly
+        if _is_order_cancelled_or_gone(clean_order_id, had_stored_order):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Order '{clean_order_id}' is no longer available.",
+            )
 
         safe_filename = f"{clean_order_id}.pdf"
         return StreamingResponse(
@@ -642,14 +961,18 @@ async def download_order_document(order_id: str, doc_id: Optional[str] = None):
         )
     except HTTPException:
         raise
-    except Exception as exc:
-        traceback.print_exc()
+    except Exception:
+        if _is_order_cancelled_or_gone(clean_order_id, had_stored_order):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Order '{clean_order_id}' is no longer available.",
+            )
+        logger.exception("Failed to assemble PDF for order '%s'", clean_order_id)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
                 "error": "Failed to assemble order documents into print-ready PDF",
-                "detail": str(exc),
-                "order_id": order_id,
+                "order_id": clean_order_id,
             },
         )
 
@@ -667,6 +990,13 @@ async def get_print_ready_pdf(
       - Converts pages/images to DeviceGray monochrome when `color_mode == 'bw'`
       - Repeats the page sequence `copies` times so one-tap printing outputs all copies
     """
+    if copies is not None and (copies < 1 or copies > MAX_COPIES):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"copies must be between 1 and {MAX_COPIES}.",
+        )
+    clean_order_id = os.path.basename(order_id.strip())
+    had_stored_order = ORDERS.get(clean_order_id) is not None
     (
         document_entries,
         order_color_mode,
@@ -682,7 +1012,8 @@ async def get_print_ready_pdf(
         )
 
     try:
-        pdf_bytes = build_print_ready_pdf(
+        pdf_bytes = await _run_pdf_task(
+            build_print_ready_pdf,
             document_entries=document_entries,
             order_color_mode=order_color_mode,
             order_copies=order_copies,
@@ -691,15 +1022,29 @@ async def get_print_ready_pdf(
             override_color_mode=color_mode,
             override_page_range=page_range,
         )
+        # Re-check order wasn't cancelled or purged while worker was generating the PDF
+        if _is_order_cancelled_or_gone(clean_order_id, had_stored_order):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Order '{order_id}' is no longer available.",
+            )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
-    except Exception as exc:
+    except Exception:
+        if _is_order_cancelled_or_gone(clean_order_id, had_stored_order):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=f"Order '{order_id}' is no longer available.",
+            )
+        logger.exception("Failed to prepare print-ready PDF for order '%s'", order_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to prepare print-ready PDF: {str(exc)}",
+            detail="Failed to prepare print-ready PDF.",
         )
 
     safe_order_id = os.path.basename(order_id.strip())
@@ -742,6 +1087,11 @@ async def preview_document_pdf(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No files provided for preview.",
         )
+    if len(upload_files) > MAX_FILES_PER_ORDER:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Maximum {MAX_FILES_PER_ORDER} files allowed per preview.",
+        )
 
     parsed_configs: List[dict] = []
     if items_config:
@@ -749,7 +1099,7 @@ async def preview_document_pdf(
             loaded = json.loads(items_config)
             if isinstance(loaded, list):
                 parsed_configs = loaded
-        except Exception:
+        except (ValueError, TypeError):
             parsed_configs = []
 
     default_color = "color" if is_color or color_mode.lower() == "color" else "bw"
@@ -757,59 +1107,47 @@ async def preview_document_pdf(
     if default_orient not in ("portrait", "landscape"):
         default_orient = "portrait"
 
-    temp_paths: List[str] = []
     document_entries: List[dict] = []
-    temp_dir = os.path.join(tempfile.gettempdir(), "printpulse_previews")
-    os.makedirs(temp_dir, exist_ok=True)
-
     try:
-        for idx, f in enumerate(upload_files):
-            ext = os.path.splitext(f.filename or "")[1].lower()
-            if ext not in (".pdf", ".png", ".jpg", ".jpeg", ".webp"):
-                raise HTTPException(
-                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                    detail=f"Unsupported preview file format: '{f.filename}'. Only PDF, JPG, and PNG are allowed.",
+        with tempfile.TemporaryDirectory(prefix="printpulse_prev_") as temp_dir:
+            for idx, f in enumerate(upload_files):
+                tmp_path, _, _ = await asyncio.to_thread(
+                    _save_validated_upload, f, temp_dir, f"prev_{idx}", True
+                )
+                cfg = (
+                    parsed_configs[idx]
+                    if idx < len(parsed_configs) and isinstance(parsed_configs[idx], dict)
+                    else {}
+                )
+                item_orient = str(cfg.get("orientation", default_orient)).strip().lower()
+                if item_orient not in ("portrait", "landscape"):
+                    item_orient = default_orient
+                item_is_color = bool(
+                    cfg.get("is_color", is_color or (color_mode.lower() == "color"))
+                )
+                item_color_mode = "color" if item_is_color else "bw"
+                item_page_range = str(cfg.get("page_range", page_range or "all")).strip() or "all"
+
+                document_entries.append(
+                    {
+                        "filepath": tmp_path,
+                        "copies": 1,
+                        "color_mode": item_color_mode,
+                        "is_color": item_is_color,
+                        "orientation": item_orient,
+                        "page_range": item_page_range,
+                        "original_filename": os.path.basename(f.filename or "preview"),
+                    }
                 )
 
-            tmp_name = f"prev_{uuid.uuid4().hex[:8]}_{idx}{ext}"
-            tmp_path = os.path.join(temp_dir, tmp_name)
-            with open(tmp_path, "wb") as buf:
-                shutil.copyfileobj(f.file, buf)
-            temp_paths.append(tmp_path)
-
-            cfg = (
-                parsed_configs[idx]
-                if idx < len(parsed_configs) and isinstance(parsed_configs[idx], dict)
-                else {}
+            pdf_bytes = await _run_pdf_task(
+                assemble_order_pdf,
+                document_entries=document_entries,
+                order_id="PREVIEW",
+                default_color_mode=default_color,
+                default_copies=1,
+                default_orientation=default_orient,
             )
-            item_orient = str(cfg.get("orientation", default_orient)).strip().lower()
-            if item_orient not in ("portrait", "landscape"):
-                item_orient = default_orient
-            item_is_color = bool(
-                cfg.get("is_color", is_color or (color_mode.lower() == "color"))
-            )
-            item_color_mode = "color" if item_is_color else "bw"
-            item_page_range = str(cfg.get("page_range", page_range or "all")).strip() or "all"
-
-            document_entries.append(
-                {
-                    "filepath": tmp_path,
-                    "copies": 1,
-                    "color_mode": item_color_mode,
-                    "is_color": item_is_color,
-                    "orientation": item_orient,
-                    "page_range": item_page_range,
-                    "original_filename": f.filename or "preview",
-                }
-            )
-
-        pdf_bytes = assemble_order_pdf(
-            document_entries=document_entries,
-            order_id="PREVIEW",
-            default_color_mode=default_color,
-            default_copies=1,
-            default_orientation=default_orient,
-        )
 
         return Response(
             content=pdf_bytes,
@@ -822,15 +1160,14 @@ async def preview_document_pdf(
         )
     except HTTPException:
         raise
-    except Exception as exc:
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except Exception:
+        logger.exception("Failed to generate print preview")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate print preview: {str(exc)}",
+            detail="Failed to generate print preview.",
         )
-    finally:
-        for p in temp_paths:
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass

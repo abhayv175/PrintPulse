@@ -22,17 +22,43 @@
   <!-- Lucide Vector Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
   
-  <!-- PDF.js client-side parser -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <script>
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  <!-- PDF.js 4.10.38 client-side parser (patched against CVE-2024-4367) -->
+  <script type="module">
+    if (typeof Promise.withResolvers !== 'function') {
+      Promise.withResolvers = function () {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+    }
+    window.pdfjsReady = (async () => {
+      const pdfjsLib = await import('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.min.mjs');
+      const workerBootstrap = [
+        "if (typeof Promise.withResolvers !== 'function') {",
+        "  Promise.withResolvers = function () {",
+        "    let resolve, reject;",
+        "    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });",
+        "    return { promise, resolve, reject };",
+        "  };",
+        "}",
+        "const _pdfjsWorker = await import('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.worker.min.mjs');",
+        "export const WorkerMessageHandler = _pdfjsWorker.WorkerMessageHandler;"
+      ].join('\n');
+      const workerBlob = new Blob([workerBootstrap], { type: 'text/javascript' });
+      pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(workerBlob);
+      window.pdfjsLib = pdfjsLib;
+      return pdfjsLib;
+    })();
   </script>
 
   <!-- Client-side UPI QR generator -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
   <!-- External Design System Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=4">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 
   <style>
     /* Dedicated Robust Toggle Switch Styling */
@@ -146,12 +172,20 @@
         </div>
       </div>
       
-      <!-- Live Status Pill -->
-      <div class="flex items-center gap-2 px-3.5 py-1.5 rounded-full liquid-glass-pill text-xs font-semibold">
-        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)] animate-pulse"></span>
-        <span class="text-gray-700 dark:text-gray-200">Linked</span>
+      <!-- Live Status Pill (real backend registration + WebSocket presence) -->
+      <div id="vendorStatusPill" class="flex items-center gap-2 px-3.5 py-1.5 rounded-full liquid-glass-pill text-xs font-semibold">
+        <span id="vendorStatusDot" class="w-2.5 h-2.5 rounded-full {% if vendor_online %}bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)] animate-pulse{% elif vendor_exists %}bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]{% else %}bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.7)]{% endif %}"></span>
+        <span id="vendorStatusText" class="text-gray-700 dark:text-gray-200">{% if vendor_online %}Online{% elif vendor_exists %}Offline{% else %}Not Found{% endif %}</span>
       </div>
     </header>
+
+    <!-- Unregistered / Typo Kiosk Warning Banner -->
+    <div id="unlinkedKioskBanner" class="{% if vendor_exists %}hidden {% endif %}w-full p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/35 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+      <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0 mt-0.5 text-rose-500"></i>
+      <span class="font-medium leading-relaxed">
+        Kiosk <span class="font-mono font-bold uppercase">{{ vendor_id }}</span> is not registered yet. Double-check the URL spelling or scan the QR code from the PrintPulse vendor app before paying.
+      </span>
+    </div>
 
     <!-- Upload Canvas / Interactive Dropzone -->
     <section class="w-full anim-stagger delay-1">
@@ -279,16 +313,27 @@
         </div>
       </label>
 
-      <!-- Main Vibrant Purple CTA Pill Button -->
-      <button
-        id="payButton"
-        type="button"
-        disabled
-        class="w-full py-4 px-6 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#6D28D9] hover:from-[#6D28D9] hover:to-[#5B21B6] text-white font-bold text-base tracking-wide flex items-center justify-center gap-2 shadow-lg shadow-purple-500/30 active:scale-[0.98] transition-all disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none"
-      >
-        <i data-lucide="shield-check" class="w-5 h-5 stroke-[2.2]"></i>
-        <span id="payButtonText">Proceed to UPI Payment</span>
-      </button>
+      <!-- Payment Options: UPI or Cash at Counter -->
+      <div id="paymentMethodButtons" class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          id="payButton"
+          type="button"
+          disabled
+          class="w-full py-4 px-5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#6D28D9] hover:from-[#6D28D9] hover:to-[#5B21B6] text-white font-bold text-base tracking-wide flex items-center justify-center gap-2 shadow-lg shadow-purple-500/30 active:scale-[0.98] transition-all disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none"
+        >
+          <i data-lucide="shield-check" class="w-5 h-5 stroke-[2.2]"></i>
+          <span id="payButtonText">Pay via UPI</span>
+        </button>
+        <button
+          id="cashOrderButton"
+          type="button"
+          disabled
+          class="w-full py-4 px-5 rounded-full bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-700 dark:text-amber-300 font-bold text-base tracking-wide flex items-center justify-center gap-2 shadow-lg shadow-amber-500/10 active:scale-[0.98] transition-all disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none"
+        >
+          <i data-lucide="banknote" class="w-5 h-5 stroke-[2.2]"></i>
+          <span id="cashOrderButtonText">Cash at Counter</span>
+        </button>
+      </div>
     </div>
 
     <!-- Dynamic UPI Checkout Card (Shown After Order Staging) -->
@@ -325,7 +370,7 @@
           <span id="upiIntentBtnText">Pay via UPI App</span>
         </a>
 
-        <!-- Primary Action Buttons: Payment Confirmation & Cash Option -->
+        <!-- Primary Action Buttons: Payment Confirmation & Back -->
         <div class="w-full flex flex-col gap-2.5">
           <!-- "Payment Done" Confirmation Button -->
           <button
@@ -337,14 +382,14 @@
             <span id="claimPaidBtnText">Payment Done</span>
           </button>
 
-          <!-- Pay Cash at Counter Button -->
+          <!-- Back to Previous State Button -->
           <button
-            id="payCashBtn"
+            id="backToOptionsBtn"
             type="button"
-            class="w-full py-3.5 px-6 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-amber-700 dark:text-amber-300 font-bold text-sm tracking-wide flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
+            class="w-full py-3.5 px-6 rounded-full bg-slate-500/10 hover:bg-slate-500/20 border border-slate-400/35 text-gray-700 dark:text-gray-200 font-bold text-sm tracking-wide flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
           >
-            <i data-lucide="banknote" class="w-5 h-5 stroke-[2.2]"></i>
-            <span>Pay Cash at Counter</span>
+            <i data-lucide="arrow-left" class="w-5 h-5 stroke-[2.2]"></i>
+            <span>Back</span>
           </button>
         </div>
 
@@ -426,6 +471,16 @@
         >
           Print Another Document
         </button>
+
+        <!-- Back to Previous State Button (shown only for unpaid Cash at Counter orders) -->
+        <button
+          id="cashBackToOptionsBtn"
+          type="button"
+          class="hidden w-full py-3.5 px-6 rounded-full bg-slate-500/10 hover:bg-slate-500/20 border border-slate-400/35 text-gray-700 dark:text-gray-200 font-bold text-sm tracking-wide flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
+        >
+          <i data-lucide="arrow-left" class="w-5 h-5 stroke-[2.2]"></i>
+          <span>Back</span>
+        </button>
       </div>
     </section>
 
@@ -433,7 +488,7 @@
     <footer class="w-full text-center pt-2 pb-4 anim-stagger delay-4">
       <p class="text-xs text-gray-500 dark:text-gray-400 flex items-center justify-center gap-1.5 font-medium">
         <i data-lucide="lock" class="w-3.5 h-3.5 text-brand-600 dark:text-brand-400"></i>
-        PrintPulse &bull; Made with 💜 by <a href="https://abhayv175.netlify.app" target="_blank" class="text-[#7C3AED] dark:text-[#A78BFA] font-semibold hover:underline">Abhay Verma</a>
+        PrintPulse &bull; Made with 💜 by <a href="https://abhayv175.netlify.app" target="_blank" rel="noopener noreferrer" class="text-[#7C3AED] dark:text-[#A78BFA] font-semibold hover:underline">Abhay Verma</a>
       </p>
     </footer>
 
@@ -504,8 +559,11 @@
     const documentsList = document.getElementById('documentsList');
     const calcFormula = document.getElementById('calcFormula');
     const totalPrice = document.getElementById('totalPrice');
+    const paymentMethodButtons = document.getElementById('paymentMethodButtons');
     const payButton = document.getElementById('payButton');
     const payButtonText = document.getElementById('payButtonText');
+    const cashOrderButton = document.getElementById('cashOrderButton');
+    const cashOrderButtonText = document.getElementById('cashOrderButtonText');
     const previewAllBtn = document.getElementById('previewAllBtn');
 
     // Live visual feedback for Privacy Auto-Delete Toggle
@@ -664,6 +722,7 @@
         if (file.type === 'application/pdf') {
           try {
             const buffer = await file.arrayBuffer();
+            const pdfjsLib = window.pdfjsLib || (await window.pdfjsReady);
             const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
             item.pageCount = pdf.numPages;
 
@@ -723,6 +782,7 @@
         calcFormula.textContent = '0 pages across 0 files';
         totalPrice.textContent = '₹0.00';
         payButton.disabled = true;
+        if (cashOrderButton) cashOrderButton.disabled = true;
         if (previewAllBtn) previewAllBtn.disabled = true;
         return;
       }
@@ -734,6 +794,15 @@
       let grandTotal = 0;
       let totalPages = 0;
 
+      function escapeHtml(val) {
+        return String(val ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
       queue.forEach((item, index) => {
         const rate = item.isColor ? rates.color : rates.bw;
         const itemTotal = item.pageCount * item.copies * rate;
@@ -742,6 +811,8 @@
 
         const card = document.createElement('div');
         card.className = "w-full liquid-glass p-4 flex flex-col gap-3 transition-all";
+        const safeName = escapeHtml(item.name);
+        const safePageRange = escapeHtml(item.pageRange || 'all');
 
         card.innerHTML = `
           <div class="flex items-center justify-between gap-3">
@@ -750,7 +821,7 @@
                 <i data-lucide="${item.file.type === 'application/pdf' ? 'file-text' : 'image'}" class="w-5 h-5 stroke-[1.8]"></i>
               </div>
               <div class="min-w-0">
-                <p class="text-xs font-bold truncate max-w-[210px] sm:max-w-[320px]">${item.name}</p>
+                <p class="text-xs font-bold truncate max-w-[210px] sm:max-w-[320px]">${safeName}</p>
                 <div class="flex items-center gap-2 mt-0.5">
                   <span class="text-[9px] font-mono px-2 py-0.5 rounded-full bg-brand-600/10 text-brand-600 dark:bg-brand-400/15 dark:text-brand-300 font-bold border border-brand-500/20">
                     ${item.isScanning ? 'SCANNING...' : `${item.pageCount} ${item.pageCount === 1 ? 'PAGE' : 'PAGES'}`}
@@ -795,7 +866,7 @@
             <!-- Page Range Pill -->
             <div class="flex items-center gap-1.5 bg-black/5 dark:bg-white/5 px-2.5 py-1 rounded-full border border-brand-500/20">
               <span class="text-[9px] font-bold text-gray-500 dark:text-gray-400">Pages:</span>
-              <input type="text" ${isCheckoutLocked ? 'disabled' : ''} value="${item.pageRange || 'all'}" onchange="${isCheckoutLocked ? '' : `updatePageRange('${item.uid}', this.value)`}" class="w-16 bg-transparent text-[10px] font-mono font-bold text-center outline-none ${isCheckoutLocked ? 'opacity-40 cursor-not-allowed' : 'text-[#7C3AED] dark:text-[#A78BFA]'} placeholder-gray-400" placeholder="all, 1-3" title="e.g. all, 1-3, 2">
+              <input type="text" ${isCheckoutLocked ? 'disabled' : ''} value="${safePageRange}" onchange="${isCheckoutLocked ? '' : `updatePageRange('${item.uid}', this.value)`}" class="w-16 bg-transparent text-[10px] font-mono font-bold text-center outline-none ${isCheckoutLocked ? 'opacity-40 cursor-not-allowed' : 'text-[#7C3AED] dark:text-[#A78BFA]'} placeholder-gray-400" placeholder="all, 1-3" title="e.g. all, 1-3, 2">
             </div>
 
             <!-- Copies & Item Total -->
@@ -877,8 +948,10 @@
 
       calcFormula.textContent = `${totalPages} total ${totalPages === 1 ? 'page' : 'pages'} across ${queue.length} ${queue.length === 1 ? 'document' : 'documents'}`;
       totalPrice.textContent = `₹${grandTotal.toFixed(2)}`;
-      payButton.disabled = queue.some(i => i.isScanning);
-      if (previewAllBtn) previewAllBtn.disabled = queue.length === 0 || queue.some(i => i.isScanning);
+      const disablePaymentActions = queue.some(i => i.isScanning);
+      payButton.disabled = disablePaymentActions;
+      if (cashOrderButton) cashOrderButton.disabled = disablePaymentActions;
+      if (previewAllBtn) previewAllBtn.disabled = queue.length === 0 || disablePaymentActions;
 
       lucide.createIcons();
     }
@@ -1064,7 +1137,8 @@
     const upiQrCanvas = document.getElementById('upiQrCanvas');
     const checkoutVpaLabel = document.getElementById('checkoutVpaLabel');
     const upiIntentBtn = document.getElementById('upiIntentBtn');
-    const payCashBtn = document.getElementById('payCashBtn');
+    const backToOptionsBtn = document.getElementById('backToOptionsBtn');
+    const cashBackToOptionsBtn = document.getElementById('cashBackToOptionsBtn');
     const cancelCheckoutBtn = document.getElementById('cancelCheckoutBtn');
     const paidOrderBadge = document.getElementById('paidOrderBadge');
     const paidAmountBadge = document.getElementById('paidAmountBadge');
@@ -1098,9 +1172,10 @@
       const oid = orderData?.order_id || activeOrderId || '';
 
       paidOrderBadge.textContent = oid;
-      paidAmountBadge.textContent = currentOrderStatus === 'pending_cash'
-        ? `CASH ₹${amount.toFixed(2)}`
-        : `PAID ₹${amount.toFixed(2)}`;
+      paidAmountBadge.textContent =
+        currentOrderStatus === 'pending_cash' || currentOrderStatus === 'cash_at_counter'
+          ? `CASH ₹${amount.toFixed(2)}`
+          : `PAID ₹${amount.toFixed(2)}`;
 
       upiPendingView.classList.add('hidden');
       upiSuccessView.classList.remove('hidden');
@@ -1129,7 +1204,14 @@
         if (confirmationDesc) {
           confirmationDesc.textContent = `Queued for Counter Payment — Please pay ₹${amount.toFixed(2)} at the counter.`;
         }
+        if (cashBackToOptionsBtn) {
+          cashBackToOptionsBtn.disabled = false;
+          cashBackToOptionsBtn.classList.remove('hidden');
+        }
       } else {
+        if (cashBackToOptionsBtn) {
+          cashBackToOptionsBtn.classList.add('hidden');
+        }
         if (headerSub) {
           headerSub.textContent = currentOrderStatus === 'completed' ? 'Printed & Ready' : 'Order Status';
         }
@@ -1162,6 +1244,8 @@
         orderWs.onmessage = (evt) => {
           try {
             const msg = JSON.parse(evt.data);
+            const msgOrderId = msg.order_id || msg.job_id || msg.order?.order_id;
+            if (msgOrderId && msgOrderId !== orderId) return;
             const status = (msg.status || msg.order?.status || (msg.event === 'order_paid' ? 'paid' : '')).toLowerCase();
             const pStatus = (msg.payment_status || msg.order?.payment_status || '').toUpperCase();
 
@@ -1276,19 +1360,18 @@
           correctLevel: QRCode.CorrectLevel.M
         });
       } else {
-        upiQrCanvas.innerHTML = `<div class="p-3 text-[11px] font-mono break-all text-brand-800">${activeUpiUri}</div>`;
+        const fallback = document.createElement('div');
+        fallback.className = 'p-3 text-[11px] font-mono break-all text-brand-800';
+        fallback.textContent = activeUpiUri;
+        upiQrCanvas.appendChild(fallback);
       }
 
       upiSuccessView.classList.add('hidden');
       cashTokenCard.classList.add('hidden');
-      payCashBtn.disabled = false;
-      payCashBtn.innerHTML = `
-        <i data-lucide="banknote" class="w-5 h-5 stroke-[2.2]"></i>
-        <span>Pay Cash at Counter</span>
-      `;
+      if (backToOptionsBtn) backToOptionsBtn.disabled = false;
       upiPendingView.classList.remove('hidden');
       upiCheckoutSection.classList.remove('hidden');
-      payButton.classList.add('hidden');
+      if (paymentMethodButtons) paymentMethodButtons.classList.add('hidden');
       upiCheckoutSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
       lucide.createIcons();
 
@@ -1335,7 +1418,7 @@
             <span>Payment Done</span>
           `;
           if (feedback) {
-            feedback.textContent = e.message || 'Could not notify shopkeeper. Please tap again or pay cash at counter.';
+            feedback.textContent = e.message || 'Could not notify shopkeeper. Please tap again or go back to choose Cash at Counter.';
             feedback.className = 'text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1';
             feedback.classList.remove('hidden');
           }
@@ -1353,35 +1436,31 @@
       window.location.href = activeUpiUri;
     });
 
-    payCashBtn.addEventListener('click', async () => {
-      if (!activeOrderId) return;
-      payCashBtn.disabled = true;
-      payCashBtn.innerHTML = `
-        <span class="inline-block w-4 h-4 border-2 border-amber-500 border-t-transparent rounded-full animate-spin"></span>
-        <span>Selecting Cash...</span>
-      `;
-      try {
-        const res = await fetch(`/api/orders/${encodeURIComponent(activeOrderId)}/select-cash`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.detail || 'Failed to select cash payment');
+    function bindBackToOptions(btn) {
+      if (!btn) return;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          await cancelCheckout();
+          if (paymentMethodButtons) {
+            paymentMethodButtons.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        } finally {
+          btn.disabled = false;
         }
-        const data = await res.json();
-        updateOrderStatusTracker('cash_at_counter', data.order || data);
-        startPaymentListeners(activeOrderId);
-      } catch (e) {
-        alert(e.message || 'Error selecting cash payment');
-        payCashBtn.disabled = false;
-        payCashBtn.innerHTML = `
-          <i data-lucide="banknote" class="w-5 h-5 stroke-[2.2]"></i>
-          <span>Pay Cash at Counter</span>
-        `;
-        lucide.createIcons();
-      }
-    });
+      });
+    }
+    bindBackToOptions(backToOptionsBtn);
+    bindBackToOptions(cashBackToOptionsBtn);
+
+    function resetPaymentActionButtons() {
+      if (paymentMethodButtons) paymentMethodButtons.classList.remove('hidden');
+      const shouldDisable = queue.length === 0 || queue.some(i => i.isScanning);
+      payButton.disabled = shouldDisable;
+      payButtonText.textContent = 'Pay via UPI';
+      if (cashOrderButton) cashOrderButton.disabled = shouldDisable;
+      if (cashOrderButtonText) cashOrderButtonText.textContent = 'Cash at Counter';
+    }
 
     async function cancelCheckout() {
       stopPaymentListeners();
@@ -1395,10 +1474,9 @@
       activeOrderId = null;
       setCheckoutLocked(false);
       cashTokenCard.classList.add('hidden');
+      if (cashBackToOptionsBtn) cashBackToOptionsBtn.classList.add('hidden');
       upiCheckoutSection.classList.add('hidden');
-      payButton.classList.remove('hidden');
-      payButton.disabled = queue.length === 0;
-      payButtonText.textContent = 'Proceed to UPI Payment';
+      resetPaymentActionButtons();
     }
 
     cancelCheckoutBtn.addEventListener('click', cancelCheckout);
@@ -1412,6 +1490,7 @@
       activeOrderId = null;
       setCheckoutLocked(false);
       cashTokenCard.classList.add('hidden');
+      if (cashBackToOptionsBtn) cashBackToOptionsBtn.classList.add('hidden');
       queue.forEach(item => {
         if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
           try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
@@ -1419,79 +1498,88 @@
       });
       queue = [];
       upiCheckoutSection.classList.add('hidden');
-      payButton.classList.remove('hidden');
-      payButtonText.textContent = 'Proceed to UPI Payment';
+      resetPaymentActionButtons();
       renderQueue();
     });
+
+    async function stageAndCreateOrder() {
+      const formData = new FormData();
+      formData.append('vendor_id', '{{ vendor_id }}');
+      const itemsConfig = queue.map(item => ({
+        copies: item.copies,
+        is_color: item.isColor,
+        page_range: item.pageRange || 'all',
+        orientation: item.orientation || 'portrait'
+      }));
+      queue.forEach(item => {
+        formData.append('files', item.file);
+      });
+
+      const primaryCopies = queue[0] ? queue[0].copies : 1;
+      const primaryIsColor = queue.some(item => item.isColor);
+      const primaryPageRange = queue[0]?.pageRange || 'all';
+      const primaryOrientation = queue[0]?.orientation || 'portrait';
+      const autoDeleteToggle = document.getElementById('autoDeleteToggle');
+      const autoDeleteRequested = autoDeleteToggle ? autoDeleteToggle.checked : false;
+
+      formData.append('copies', primaryCopies);
+      formData.append('is_color', primaryIsColor);
+      formData.append('page_range', primaryPageRange);
+      formData.append('orientation', primaryOrientation);
+      formData.append('auto_delete_after_print', autoDeleteRequested ? 'true' : 'false');
+      formData.append('items_config', JSON.stringify(itemsConfig));
+
+      const uploadRes = await fetch('/api/documents/batch-upload', {
+        method: 'POST',
+        body: formData
+      });
+
+      if (!uploadRes.ok) {
+        const err = await uploadRes.json().catch(() => ({}));
+        throw new Error(err.detail || 'Batch upload validation failed.');
+      }
+
+      const uploadData = await uploadRes.json();
+
+      const orderRes = await fetch('/api/orders/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vendor_id: '{{ vendor_id }}',
+          order_id: uploadData.order_id,
+          pages: uploadData.total_pages || 1,
+          copies: primaryCopies,
+          color_mode: primaryIsColor ? 'color' : 'bw',
+          page_range: primaryPageRange,
+          orientation: primaryOrientation,
+          auto_delete_after_print: autoDeleteRequested
+        })
+      });
+
+      if (!orderRes.ok) {
+        const err = await orderRes.json().catch(() => ({}));
+        try {
+          await fetch(`/api/documents/orders/${encodeURIComponent(uploadData.order_id)}/cancel`, {
+            method: 'POST'
+          });
+        } catch (_) {}
+        throw new Error(err.detail || 'Failed to create print order.');
+      }
+
+      const orderPayload = await orderRes.json();
+      return { uploadData, orderPayload };
+    }
 
     payButton.addEventListener('click', async () => {
       if (queue.length === 0) return;
 
       payButton.disabled = true;
-      payButtonText.textContent = 'Uploading & Creating UPI Order...';
+      if (cashOrderButton) cashOrderButton.disabled = true;
+      payButtonText.textContent = 'Creating UPI Order...';
       setCheckoutLocked(true);
 
       try {
-        const formData = new FormData();
-        formData.append('vendor_id', '{{ vendor_id }}');
-        const itemsConfig = queue.map(item => ({
-          copies: item.copies,
-          is_color: item.isColor,
-          page_range: item.pageRange || 'all',
-          orientation: item.orientation || 'portrait'
-        }));
-        queue.forEach(item => {
-          formData.append('files', item.file);
-        });
-
-        const primaryCopies = queue[0] ? queue[0].copies : 1;
-        const primaryIsColor = queue.some(item => item.isColor);
-        const primaryPageRange = queue[0]?.pageRange || 'all';
-        const primaryOrientation = queue[0]?.orientation || 'portrait';
-        const autoDeleteToggle = document.getElementById('autoDeleteToggle');
-        const autoDeleteRequested = autoDeleteToggle ? autoDeleteToggle.checked : false;
-
-        formData.append('copies', primaryCopies);
-        formData.append('is_color', primaryIsColor);
-        formData.append('page_range', primaryPageRange);
-        formData.append('orientation', primaryOrientation);
-        formData.append('auto_delete_after_print', autoDeleteRequested ? 'true' : 'false');
-        formData.append('items_config', JSON.stringify(itemsConfig));
-
-        const uploadRes = await fetch('/api/documents/batch-upload', {
-          method: 'POST',
-          body: formData
-        });
-
-        if (!uploadRes.ok) {
-          const err = await uploadRes.json();
-          throw new Error(err.detail || 'Batch upload validation failed.');
-        }
-
-        const uploadData = await uploadRes.json();
-
-        // Finalize order and retrieve NPCI-compliant UPI intent payload
-        const orderRes = await fetch('/api/orders/create', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            vendor_id: '{{ vendor_id }}',
-            order_id: uploadData.order_id,
-            pages: uploadData.total_pages || 1,
-            copies: primaryCopies,
-            color_mode: primaryIsColor ? 'color' : 'bw',
-            page_range: primaryPageRange,
-            orientation: primaryOrientation,
-            auto_delete_after_print: autoDeleteRequested
-          })
-        });
-
-        if (!orderRes.ok) {
-          const err = await orderRes.json();
-          throw new Error(err.detail || 'Failed to create UPI payment order.');
-        }
-
-        const orderPayload = await orderRes.json();
+        const { uploadData, orderPayload } = await stageAndCreateOrder();
         renderUpiCheckoutCard(
           orderPayload,
           uploadData.uploaded_documents.length,
@@ -1500,10 +1588,103 @@
       } catch (err) {
         alert(`Error: ${err.message}`);
         setCheckoutLocked(false);
-        payButton.disabled = false;
-        payButtonText.textContent = 'Proceed to UPI Payment';
+        resetPaymentActionButtons();
       }
     });
+
+    if (cashOrderButton) {
+      cashOrderButton.addEventListener('click', async () => {
+        if (queue.length === 0) return;
+
+        payButton.disabled = true;
+        cashOrderButton.disabled = true;
+        if (cashOrderButtonText) cashOrderButtonText.textContent = 'Generating Token...';
+        setCheckoutLocked(true);
+
+        let createdOrderId = null;
+        try {
+          const { orderPayload } = await stageAndCreateOrder();
+          createdOrderId = orderPayload.order_id;
+
+          const cashRes = await fetch(`/api/orders/${encodeURIComponent(createdOrderId)}/select-cash`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+          });
+          if (!cashRes.ok) {
+            const err = await cashRes.json().catch(() => ({}));
+            throw new Error(err.detail || 'Failed to select cash payment.');
+          }
+          const cashData = await cashRes.json();
+
+          activeOrderId = createdOrderId;
+          activeOrderAmount = Number(orderPayload.total_amount || 0);
+          activeUpiUri = '';
+          if (paymentMethodButtons) paymentMethodButtons.classList.add('hidden');
+          cashTokenCard.classList.add('hidden');
+          upiCheckoutSection.classList.remove('hidden');
+          updateOrderStatusTracker('cash_at_counter', cashData.order || cashData);
+          upiCheckoutSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          startPaymentListeners(activeOrderId);
+        } catch (err) {
+          if (createdOrderId) {
+            try {
+              await fetch(`/api/documents/orders/${encodeURIComponent(createdOrderId)}/cancel`, {
+                method: 'POST'
+              });
+            } catch (_) {}
+          }
+          alert(`Error: ${err.message}`);
+          activeOrderId = null;
+          setCheckoutLocked(false);
+          resetPaymentActionButtons();
+        }
+      });
+    }
+
+    // Periodically refresh real vendor registration & WebSocket online status
+    let vendorStatusInFlight = false;
+    async function refreshVendorStatus() {
+      if (vendorStatusInFlight) return;
+      const dot = document.getElementById('vendorStatusDot');
+      const label = document.getElementById('vendorStatusText');
+      const banner = document.getElementById('unlinkedKioskBanner');
+      if (!dot || !label) return;
+      const setStatusUnavailable = () => {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-slate-400';
+        label.textContent = 'Status unavailable';
+      };
+      vendorStatusInFlight = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch('/api/vendor/{{ vendor_id }}/status', { signal: controller.signal });
+        if (!res.ok) {
+          setStatusUnavailable();
+          return;
+        }
+        const data = await res.json();
+        if (!data.exists) {
+          dot.className = 'w-2.5 h-2.5 rounded-full bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.7)]';
+          label.textContent = 'Not Found';
+          if (banner) banner.classList.remove('hidden');
+        } else if (data.online) {
+          dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)] animate-pulse';
+          label.textContent = 'Online';
+          if (banner) banner.classList.add('hidden');
+        } else {
+          dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]';
+          label.textContent = 'Offline';
+          if (banner) banner.classList.add('hidden');
+        }
+      } catch (_) {
+        setStatusUnavailable();
+      } finally {
+        clearTimeout(timeoutId);
+        vendorStatusInFlight = false;
+      }
+    }
+    refreshVendorStatus();
+    setInterval(refreshVendorStatus, 15000);
   </script>
 </body>
 </html>

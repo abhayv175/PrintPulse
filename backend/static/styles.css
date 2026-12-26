@@ -46,16 +46,32 @@
   }
 }
 
+html {
+  background-color: var(--bg-gradient-mid);
+  min-height: 100%;
+}
+
 body {
   font-family: 'Plus Jakarta Sans', sans-serif;
   -webkit-tap-highlight-color: transparent;
+  background-color: var(--bg-gradient-mid);
+  color: var(--text-primary);
+  min-height: 100vh;
+  min-height: 100dvh;
+  position: relative;
+  overflow-x: hidden;
+}
+
+/* Fixed full-viewport animated mesh backdrop so page expansion never shifts or seams */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
   background: linear-gradient(135deg, var(--bg-gradient-start), var(--bg-gradient-mid), var(--bg-gradient-end));
   background-size: 200% 200%;
   animation: meshGradientFlow 16s ease infinite;
-  color: var(--text-primary);
-  min-height: 100vh;
-  position: relative;
-  overflow-x: hidden;
 }
 
 /* Ambient Floating Mesh Orbs */
@@ -64,7 +80,7 @@ body {
   border-radius: 9999px;
   filter: blur(65px);
   pointer-events: none;
-  z-index: 0;
+  z-index: 1;
 }
 
 .ambient-orb-1 {

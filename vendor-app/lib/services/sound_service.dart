@@ -84,13 +84,13 @@ class SoundService {
 
   /// Plays incoming order chime with AudioPlayer, haptic feedback, and system alert.
   static Future<void> playOrderChime() async {
+    if (!enabled) return;
+
     // 1. Immediate tactile and system alert feedback
     try {
       HapticFeedback.mediumImpact().catchError((_) {});
       SystemSound.play(SystemSoundType.alert).catchError((_) {});
     } catch (_) {}
-
-    if (!enabled) return;
 
     // 2. High-fidelity audio chime playback via AudioPlayer (audioplayers ^6.1.0)
     try {

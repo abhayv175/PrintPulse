@@ -1,0 +1,27 @@
+# Credentials & secrets
+*service-account*.json
+*firebase-adminsdk*.json
+*.env
+.env*
+*.pem
+*.key
+key.properties
+*.jks
+*.keystore
+
+# Local data & tests
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+orders_store.json
+uploads/
+tests/
+
+# Python / VCS / OS caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+.gitignore
+.DS_Store

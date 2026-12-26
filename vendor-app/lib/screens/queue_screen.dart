@@ -98,24 +98,35 @@ Future<bool> handleConfirmCashAndPrint(
   );
 
   try {
-    try {
-      final confirmUri = ApiConfig.confirmCashUri(order.orderId);
-      final response = await client.post(
-        confirmUri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'confirmed_by': 'vendor'}),
-      ).timeout(const Duration(seconds: 4));
+    final confirmUri = ApiConfig.confirmCashUri(order.orderId);
+    final response = await client.post(
+      confirmUri,
+      headers: await ApiConfig.authHeaders(
+        base: {'Content-Type': 'application/json'},
+      ),
+      body: jsonEncode({'confirmed_by': 'vendor'}),
+    ).timeout(const Duration(seconds: 7));
 
-      if (response.statusCode == 200) {
-        final dynamic data = jsonDecode(response.body);
-        if (data is Map && data['order'] is Map) {
-          paidJob = PrintJob.fromJson(Map<String, dynamic>.from(data['order'] as Map));
-        } else if (data is Map && data['order_id'] != null) {
-          paidJob = PrintJob.fromJson(Map<String, dynamic>.from(data));
-        }
+    if (response.statusCode != 200) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not confirm cash payment (HTTP ${response.statusCode}). Order was not printed.',
+            ),
+            backgroundColor: AppColors.dangerRed,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       }
-    } catch (e) {
-      debugPrint('Warning: Failed to confirm cash order on backend: $e');
+      return false;
+    }
+
+    final dynamic data = jsonDecode(response.body);
+    if (data is Map && data['order'] is Map) {
+      paidJob = PrintJob.fromJson(Map<String, dynamic>.from(data['order'] as Map));
+    } else if (data is Map && data['order_id'] != null) {
+      paidJob = PrintJob.fromJson(Map<String, dynamic>.from(data));
     }
 
     if (onOrderPaid != null) {
@@ -130,6 +141,18 @@ Future<bool> handleConfirmCashAndPrint(
       httpClient: client,
       printExecutor: printExecutor,
     );
+  } catch (e) {
+    debugPrint('Error confirming cash order on backend: $e');
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Network error confirming cash payment. Order was not printed.'),
+          backgroundColor: AppColors.dangerRed,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+    return false;
   } finally {
     if (ownsClient) {
       client.close();
@@ -139,7 +162,7 @@ Future<bool> handleConfirmCashAndPrint(
 
 /// Hardened Zero-Fee UPI "Verify & Print" handler that:
 /// 1. Submits verification approval (or rejection) to POST /api/jobs/{order_id}/verify-payment.
-/// 2. Updates order status to PAID and spools the print job immediately on approval.
+/// 2. Updates order status to PAID and spools the print job ONLY on backend 200 OK.
 Future<bool> handleVerifyPaymentAndPrint(
   BuildContext context,
   PrintJob order, {
@@ -158,24 +181,35 @@ Future<bool> handleVerifyPaymentAndPrint(
   );
 
   try {
-    try {
-      final verifyUri = ApiConfig.verifyJobPaymentUri(order.orderId);
-      final response = await client.post(
-        verifyUri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'approved': approved, 'verified_by': 'vendor_app'}),
-      ).timeout(const Duration(seconds: 7));
+    final verifyUri = ApiConfig.verifyJobPaymentUri(order.orderId);
+    final response = await client.post(
+      verifyUri,
+      headers: await ApiConfig.authHeaders(
+        base: {'Content-Type': 'application/json'},
+      ),
+      body: jsonEncode({'approved': approved, 'verified_by': 'vendor_app'}),
+    ).timeout(const Duration(seconds: 7));
 
-      if (response.statusCode == 200) {
-        final dynamic data = jsonDecode(response.body);
-        if (data is Map && data['order'] is Map) {
-          updatedJob = PrintJob.fromJson(Map<String, dynamic>.from(data['order'] as Map));
-        } else if (data is Map && data['order_id'] != null) {
-          updatedJob = PrintJob.fromJson(Map<String, dynamic>.from(data));
-        }
+    if (response.statusCode != 200) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not verify payment (HTTP ${response.statusCode}). Please retry.',
+            ),
+            backgroundColor: AppColors.dangerRed,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       }
-    } catch (e) {
-      debugPrint('Warning: Failed to verify job payment on backend: $e');
+      return false;
+    }
+
+    final dynamic data = jsonDecode(response.body);
+    if (data is Map && data['order'] is Map) {
+      updatedJob = PrintJob.fromJson(Map<String, dynamic>.from(data['order'] as Map));
+    } else if (data is Map && data['order_id'] != null) {
+      updatedJob = PrintJob.fromJson(Map<String, dynamic>.from(data));
     }
 
     if (onOrderUpdated != null) {
@@ -184,14 +218,24 @@ Future<bool> handleVerifyPaymentAndPrint(
 
     if (!approved || !context.mounted) return false;
 
-    // Decoupled Print Spooling: Payment is ALREADY approved and marked PAID.
-    // If print dialog fails or is cancelled, the order remains PAID.
     return await handlePrintOrder(
       context,
       updatedJob,
       httpClient: client,
       printExecutor: printExecutor,
     );
+  } catch (e) {
+    debugPrint('Error verifying job payment on backend: $e');
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Network error verifying payment. Please retry.'),
+          backgroundColor: AppColors.dangerRed,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+    return false;
   } finally {
     if (ownsClient) {
       client.close();
@@ -201,10 +245,9 @@ Future<bool> handleVerifyPaymentAndPrint(
 
 /// Hardened "Print Now" handler that:
 /// 1. Immediately presents visible loading diagnostic feedback.
-/// 2. Normalizes download URL to the active host (jh0yc.aiccloud.online).
-/// 3. Downloads the compiled A4 application/pdf stream directly from FastAPI.
-/// 4. Feeds raw PDF bytes directly to Printing.layoutPdf without client-side image decoding.
-/// 5. Catches all network/HTTP and platform errors and displays a clear red SnackBar.
+/// 2. Verifies order transition to "printing" (halts on 409/410 cancelled/completed).
+/// 3. Streams private/auto-delete orders in-memory without persisting to disk.
+/// 4. Validates %PDF signature and reverts "printing" -> "paid" on any failure.
 Future<bool> handlePrintOrder(
   BuildContext context,
   PrintJob order, {
@@ -213,7 +256,6 @@ Future<bool> handlePrintOrder(
 }) async {
   if (!order.isPaid) return false;
 
-  // 1. Visible Diagnostic Feedback: Immediate loading SnackBar
   ScaffoldMessenger.of(context).clearSnackBars();
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
@@ -243,26 +285,34 @@ Future<bool> handlePrintOrder(
     ),
   );
 
+  final int sessionGen = OrderHistoryService.sessionGeneration;
   final client = httpClient ?? http.Client();
   final bool ownsClient = httpClient == null;
+  bool markedPrintingOnServer = false;
+  bool attemptedPrintingTransition = false;
+  final bool isPrivateOrder = order.autoDeleteAfterPrint || order.isPrivate;
 
   try {
-    // 1b. Transition order status to "printing" in backend & live tracking
+    // 1b. Transition order status to "printing"; halt if cancelled/completed (409/410)
     try {
+      attemptedPrintingTransition = true;
       final statusUri = ApiConfig.updateOrderStatusUri(order.orderId);
-      await client.post(
+      final statusRes = await client.post(
         statusUri,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({'status': 'printing'}),
       ).timeout(const Duration(seconds: 4));
-    } catch (e) {
+      if (statusRes.statusCode == 409 || statusRes.statusCode == 410) {
+        attemptedPrintingTransition = false;
+        throw Exception('Order is no longer available to print (HTTP ${statusRes.statusCode}).');
+      }
+      markedPrintingOnServer = statusRes.statusCode == 200;
+    } on Exception catch (e) {
+      if (e.toString().contains('no longer available to print')) rethrow;
       debugPrint('Failed to broadcast printing status to backend: $e');
     }
 
-    // 2. Download-First Print Architecture:
-    // Sanitize job filename so Android's PrintManager / DocumentsUI does not fail on Save as PDF
-    final String cleanOrderId = order.orderId
-        .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+    final String cleanOrderId = OrderHistoryService.sanitizeOrderFileName(order.orderId);
     final String jobName = cleanOrderId.toLowerCase().endsWith('.pdf')
         ? cleanOrderId
         : '$cleanOrderId.pdf';
@@ -271,18 +321,16 @@ Future<bool> handlePrintOrder(
     final localPdfFile = File('${ordersDir.path}/$jobName');
     Uint8List? pdfBytes;
 
-    // Check cached file on disk: ensure valid %PDF signature
-    if (localPdfFile.existsSync() && localPdfFile.lengthSync() >= 4) {
+    // Check cached file on disk: ensure valid %PDF signature (skip cache if private)
+    if (!isPrivateOrder && localPdfFile.existsSync() && localPdfFile.lengthSync() >= 4) {
       final cachedBytes = localPdfFile.readAsBytesSync();
       if (cachedBytes.length >= 4 &&
           cachedBytes[0] == 0x25 &&
           cachedBytes[1] == 0x50 &&
           cachedBytes[2] == 0x44 &&
           cachedBytes[3] == 0x46) {
-        debugPrint('Valid cached PDF found at: ${localPdfFile.path}');
         pdfBytes = cachedBytes;
       } else {
-        debugPrint('Corrupt cached PDF at: ${localPdfFile.path}. Deleting.');
         try {
           localPdfFile.deleteSync();
         } catch (_) {}
@@ -290,49 +338,49 @@ Future<bool> handlePrintOrder(
     }
 
     if (pdfBytes == null || pdfBytes.isEmpty) {
-      String rawDownloadUrl = '';
-      if (order.downloadUrl.isNotEmpty) {
-        rawDownloadUrl = order.downloadUrl;
-      } else if (order.documents.isNotEmpty &&
-          order.documents.first.downloadUrl.isNotEmpty) {
-        rawDownloadUrl = order.documents.first.downloadUrl;
-      } else {
-        rawDownloadUrl =
-            ApiConfig.downloadDocumentUri(order.orderId).toString();
-      }
+      // Always prefer top-level merged download URL (never documents.first which drops extra docs)
+      final String rawDownloadUrl = order.downloadUrl.isNotEmpty
+          ? order.downloadUrl
+          : ApiConfig.downloadDocumentUri(order.orderId).toString();
 
       final String normalizedUrl = normalizeDownloadUrl(rawDownloadUrl);
       final Uri targetUri = Uri.parse(normalizedUrl);
+      final expectedHost = Uri.parse(ApiConfig.restBaseUrl).host.toLowerCase();
+      final Uri safeUri = (targetUri.host.isNotEmpty &&
+              targetUri.host.toLowerCase() == expectedHost)
+          ? targetUri
+          : ApiConfig.downloadDocumentUri(order.orderId);
 
-      // Network & download timeout increased to 90 seconds for large multi-page scans / wake-ups
       final response =
-          await client.get(targetUri).timeout(const Duration(seconds: 90));
+          await client.get(safeUri).timeout(const Duration(seconds: 90));
 
       if (response.statusCode != 200) {
-        throw Exception('HTTP ${response.statusCode}: ${response.body}');
+        throw Exception('Document download failed (HTTP ${response.statusCode}).');
       }
 
       final Uint8List downloadedBytes = response.bodyBytes;
       if (downloadedBytes.isEmpty) {
-        throw Exception(
-            'Downloaded document from $targetUri is empty (0 bytes).');
+        throw Exception('Downloaded document is empty.');
       }
 
-      // Validate PDF signature (%PDF)
       if (downloadedBytes.length < 4 ||
           downloadedBytes[0] != 0x25 ||
           downloadedBytes[1] != 0x50 ||
           downloadedBytes[2] != 0x44 ||
           downloadedBytes[3] != 0x46) {
-        final sample = downloadedBytes.length > 60
-            ? String.fromCharCodes(downloadedBytes.take(60))
-            : String.fromCharCodes(downloadedBytes);
-        throw Exception('Server returned invalid PDF format: $sample');
+        throw Exception('Server returned an invalid PDF document.');
       }
 
-      // Flush completely to local disk storage before print spooling
-      localPdfFile.writeAsBytesSync(downloadedBytes, flush: true);
-      debugPrint('Order PDF cached at: ${localPdfFile.path}');
+      // Only persist to disk when privacy auto-delete is disabled
+      if (!isPrivateOrder) {
+        await OrderHistoryService.writeCachedPdf(
+          vendorId: order.vendorId,
+          orderId: cleanOrderId,
+          targetFile: localPdfFile,
+          bytes: downloadedBytes,
+          expectedSessionGeneration: sessionGen,
+        );
+      }
 
       pdfBytes = downloadedBytes;
     }
@@ -341,15 +389,15 @@ Future<bool> handlePrintOrder(
       throw Exception('PDF payload is empty (0 bytes).');
     }
 
+    final Uint8List finalPdfBytes = pdfBytes;
     final bool isLandscape = order.isLandscape;
     final PdfPageFormat pageFormat =
         isLandscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
 
-    // 3. Print execution: strictly feed validated in-memory PDF bytes to layoutPdf
     final bool printed;
     if (printExecutor != null) {
       printed = await printExecutor(
-        pdfBytes: pdfBytes,
+        pdfBytes: finalPdfBytes,
         name: jobName,
         format: pageFormat,
         dynamicLayout: false,
@@ -359,11 +407,10 @@ Future<bool> handlePrintOrder(
         name: jobName,
         format: pageFormat,
         dynamicLayout: false,
-        onLayout: (PdfPageFormat format) async => pdfBytes!,
+        onLayout: (PdfPageFormat format) async => finalPdfBytes,
       );
     }
 
-    // 4. If printing completed successfully, transition status to "completed"
     if (printed) {
       try {
         final statusUri = ApiConfig.updateOrderStatusUri(order.orderId);
@@ -376,42 +423,27 @@ Future<bool> handlePrintOrder(
         debugPrint('Failed to broadcast completed status to backend: $e');
       }
 
-      // Persist completed order metadata locally for zero-database architecture
       final completedJob = order.copyWith(
         status: 'completed',
         paymentStatus: 'COMPLETED',
         paidAt: order.paidAt ?? DateTime.now().toIso8601String(),
       );
-      unawaited(OrderHistoryService.recordOrder(order.vendorId, completedJob));
+      unawaited(
+        OrderHistoryService.recordOrder(
+          order.vendorId,
+          completedJob,
+          expectedSessionGeneration: sessionGen,
+        ),
+      );
 
-      // Conditional privacy deletion: if customer turned on auto-delete or marked private,
-      // automatically delete the cached PDF file from local storage to protect privacy.
-      final bool isPrivateOrder =
-          order.autoDeleteAfterPrint || order.isPrivate;
-      if (isPrivateOrder) {
+      if (isPrivateOrder && localPdfFile.existsSync()) {
         try {
-          if (localPdfFile.existsSync()) {
-            localPdfFile.deleteSync();
-            debugPrint(
-                'Customer requested instant deletion: document deleted from device: ${localPdfFile.path}');
-          } else {
-            final fallbackFile =
-                File('${ordersDir.path}/${order.orderId}.pdf');
-            if (fallbackFile.existsSync()) {
-              fallbackFile.deleteSync();
-              debugPrint(
-                  'Customer requested instant deletion: document deleted from device: ${fallbackFile.path}');
-            }
-          }
+          localPdfFile.deleteSync();
         } catch (e) {
           debugPrint('Error deleting local PDF on auto-delete request: $e');
         }
-      } else {
-        debugPrint(
-            'Auto-delete off: ${order.orderId}.pdf retained in PrintPulse_Orders.');
       }
-    } else {
-      // Print dialog cancelled or backed out; revert backend status to paid
+    } else if (markedPrintingOnServer || attemptedPrintingTransition) {
       try {
         final statusUri = ApiConfig.updateOrderStatusUri(order.orderId);
         await client.post(
@@ -430,6 +462,16 @@ Future<bool> handlePrintOrder(
 
     return printed;
   } catch (e) {
+    if (markedPrintingOnServer || attemptedPrintingTransition) {
+      try {
+        final statusUri = ApiConfig.updateOrderStatusUri(order.orderId);
+        await client.post(
+          statusUri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'status': 'paid'}),
+        ).timeout(const Duration(seconds: 4));
+      } catch (_) {}
+    }
     if (context.mounted) {
       ScaffoldMessenger.of(context).clearSnackBars();
       ScaffoldMessenger.of(context).showSnackBar(
@@ -441,7 +483,7 @@ Future<bool> handlePrintOrder(
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Print Error: $e',
+                  'Print Error: ${e.toString().replaceFirst('Exception: ', '')}',
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
@@ -457,6 +499,16 @@ Future<bool> handlePrintOrder(
     }
     return false;
   } finally {
+    if (isPrivateOrder) {
+      try {
+        final ordersDir = await getOrdersDirectory();
+        final cleanId = OrderHistoryService.sanitizeOrderFileName(order.orderId);
+        final leftover = File('${ordersDir.path}/$cleanId.pdf');
+        if (leftover.existsSync()) {
+          leftover.deleteSync();
+        }
+      } catch (_) {}
+    }
     if (ownsClient) {
       client.close();
     }

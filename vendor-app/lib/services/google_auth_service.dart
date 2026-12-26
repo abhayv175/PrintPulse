@@ -30,18 +30,19 @@ class GoogleAuthService {
       return _initCompleter!.future;
     }
 
-    _initCompleter = Completer<void>();
+    final completer = Completer<void>();
+    _initCompleter = completer;
     try {
       final clientId = (serverClientId ?? ApiConfig.googleWebClientId).trim();
       await GoogleSignIn.instance.initialize(
         serverClientId: clientId.isNotEmpty ? clientId : null,
       );
       _isInitialized = true;
-      _initCompleter!.complete();
-    } catch (e) {
-      _initCompleter!.completeError(e);
+      completer.complete();
+    } catch (e, st) {
       _initCompleter = null;
-      rethrow;
+      completer.completeError(e, st);
+      return completer.future;
     }
   }
 
@@ -82,6 +83,7 @@ class GoogleAuthService {
   /// Signs out of the Google session across the app.
   static Future<void> signOut() async {
     try {
+      await initialize();
       await GoogleSignIn.instance.signOut();
     } catch (e) {
       debugPrint('Warning: GoogleSignIn.signOut error: $e');

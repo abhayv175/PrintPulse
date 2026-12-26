@@ -11,7 +11,7 @@ plugins {
 val keystorePropertiesFile = rootProject.file("key.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
 android {
@@ -63,6 +63,21 @@ android {
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
             } else {
+                val requiresReleaseSigning = gradle.startParameter.taskNames.any { rawName ->
+                    val name = rawName.substringAfterLast(':').lowercase()
+                    name.contains("release") &&
+                        (name.startsWith("assemble") ||
+                            name.startsWith("bundle") ||
+                            name.startsWith("package") ||
+                            name.startsWith("install") ||
+                            name.startsWith("publish") ||
+                            name.startsWith("sign"))
+                }
+                if (requiresReleaseSigning) {
+                    throw GradleException(
+                        "Missing android/key.properties for release signing. Refusing to sign release build with debug key."
+                    )
+                }
                 signingConfigs.getByName("debug")
             }
         }

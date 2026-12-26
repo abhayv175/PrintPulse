@@ -1,11 +1,14 @@
+import math
 import os
 import random
+import re
 import urllib.parse
 import uuid
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Body, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status as http_status
+from pydantic import BaseModel, Field
+from app.core.db import TERMINAL_ORDER_STATUSES, normalize_vendor_id, transition_order_status
 from app.core.network import get_base_url
 from app.core.pricing import build_upi_uri, compute_order_amount
 from app.core.fcm import trigger_fcm_notification
@@ -14,9 +17,12 @@ from app.api.routes_vendor import (
     ConnectionManager,
     get_vendor_profile,
     manager,
+    verify_vendor_session,
     DEFAULT_VENDOR_UPI_ID,
     DEFAULT_VENDOR_NAME,
 )
+
+ORDER_ID_REGEX = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 router = APIRouter()
 
@@ -43,7 +49,7 @@ def _trigger_pusher(channel: str, event_name: str, data: dict):
 
 
 # Tracks active customer checkout WebSockets listening on /ws/orders/{order_id}
-order_ws_manager = ConnectionManager()
+order_ws_manager = ConnectionManager(normalize_keys=False)
 
 DEFAULT_HOST_URL = get_base_url()
 
@@ -61,13 +67,13 @@ class CreateOrderRequest(BaseModel):
     vendor_vpa: Optional[str] = None
     vendor_name: Optional[str] = None
     payer_name: Optional[str] = None
-    auto_delete_after_print: bool = False
+    auto_delete_after_print: Optional[bool] = None
 
 
 class ClaimPaymentRequest(BaseModel):
     utr_number: Optional[str] = None
     payer_name: Optional[str] = None
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class VerifyPaymentRequest(BaseModel):
@@ -78,7 +84,7 @@ class VerifyPaymentRequest(BaseModel):
     verified_by: str = "webhook"
     payer_name: Optional[str] = None
     payer_vpa: Optional[str] = None
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class UpdateOrderStatusRequest(BaseModel):
@@ -98,7 +104,7 @@ def _build_paid_event_payload(order: dict) -> dict:
         pages = int(order.get("total_pages") or order.get("pages") or 1)
         copies = int(order.get("copies") or 1)
     color_mode = order.get("color_mode") or "bw"
-    paid_at = order.get("paid_at") or datetime.now().isoformat(timespec="seconds")
+    paid_at = order.get("paid_at")
     auto_delete = bool(order.get("auto_delete_after_print", False))
     payment_method = order.get("payment_method") or "upi"
     token_code = order.get("token_code")
@@ -180,25 +186,41 @@ def recalculate_order_amount(order: dict) -> float:
     bw_price = float(vendor.get("bw_price", 2.0))
     color_price = float(vendor.get("color_price", 10.0))
 
+    from decimal import Decimal, ROUND_HALF_UP
+
+    def _round_money(val: Decimal) -> Decimal:
+        return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
     documents = order.get("documents") or []
     if documents and isinstance(documents, list):
-        total = 0.0
+        total = Decimal("0.00")
         for doc in documents:
             if not isinstance(doc, dict):
                 continue
             pages = int(doc.get("pages", 1) or 1)
             copies = int(doc.get("copies", 1) or 1)
             is_color = bool(doc.get("is_color", False))
-            rate = float(doc.get("rate_per_page") or (color_price if is_color else bw_price))
-            total += round(pages * copies * rate, 2)
-        return round(total, 2)
+            rate_raw = doc.get("rate_per_page")
+            if rate_raw is not None:
+                rate = Decimal(str(rate_raw))
+            elif doc.get("subtotal") is not None and pages > 0 and copies > 0:
+                rate = Decimal(str(doc["subtotal"])) / Decimal(pages * copies)
+            elif doc.get("amount") is not None and pages > 0 and copies > 0:
+                rate = Decimal(str(doc["amount"])) / Decimal(pages * copies)
+            elif doc.get("price") is not None and pages > 0 and copies > 0:
+                rate = Decimal(str(doc["price"])) / Decimal(pages * copies)
+            else:
+                rate = Decimal(str(color_price if is_color else bw_price))
+            total += _round_money(Decimal(pages) * Decimal(copies) * rate)
+        return float(_round_money(total))
     else:
         # Fallback for single-file orders created directly via /api/orders/create
         pages = int(order.get("pages", order.get("total_pages", 1)) or 1)
         copies = int(order.get("copies", 1) or 1)
         is_color = str(order.get("color_mode", "")).lower() == "color" or bool(order.get("is_color", False))
-        rate = color_price if is_color else bw_price
-        return round(pages * copies * rate, 2)
+        rate_raw = order.get("rate_per_page")
+        rate = Decimal(str(rate_raw if rate_raw is not None else (color_price if is_color else bw_price)))
+        return float(_round_money(Decimal(pages) * Decimal(copies) * rate))
 
 
 def validate_cart_and_amount(order: dict, submitted_amount: Optional[float] = None) -> float:
@@ -207,46 +229,53 @@ def validate_cart_and_amount(order: dict, submitted_amount: Optional[float] = No
     1. The order has not been cancelled or marked cart_invalidated.
     2. The re-calculated sum of all exact documents currently tied to this order_id
        matches the server's locked total_amount.
-    3. If a submitted payment amount is provided, it matches the server-calculated total.
+    3. If a submitted payment amount is provided, it is finite and matches the server-calculated total.
     Raises HTTPException(400) if any discrepancy is detected.
     """
     if order.get("status") == "cancelled" or order.get("cart_invalidated"):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="Cart modified after payment initiation. Please restart checkout.",
         )
 
     expected_amount = recalculate_order_amount(order)
-    current_total = round(float(order.get("total_amount", 0.0)), 2)
+    current_raw = float(order.get("total_amount", 0.0))
+    if not math.isfinite(current_raw):
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Invalid order total amount.",
+        )
+    current_total = round(current_raw, 2)
 
     # Check if order total differs from exact document sum
     if abs(current_total - expected_amount) > 0.01:
         order["cart_invalidated"] = True
         save_orders_to_disk()
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="Cart modified after payment initiation. Please restart checkout.",
         )
 
     # Check if locked_amount from checkout initiation differs from recalculation
     locked_amount = order.get("locked_amount")
     if locked_amount is not None:
-        if abs(float(locked_amount) - expected_amount) > 0.01:
+        locked_val = float(locked_amount)
+        if not math.isfinite(locked_val) or abs(locked_val - expected_amount) > 0.01:
             order["cart_invalidated"] = True
             save_orders_to_disk()
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=http_status.HTTP_400_BAD_REQUEST,
                 detail="Cart modified after payment initiation. Please restart checkout.",
             )
 
     # Check submitted payment amount if provided
     if submitted_amount is not None:
-        sub_amt = round(float(submitted_amount), 2)
-        if abs(sub_amt - expected_amount) > 0.01:
+        sub_val = float(submitted_amount)
+        if not math.isfinite(sub_val) or abs(round(sub_val, 2) - expected_amount) > 0.01:
             order["cart_invalidated"] = True
             save_orders_to_disk()
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=http_status.HTTP_400_BAD_REQUEST,
                 detail="Cart modified after payment initiation. Please restart checkout.",
             )
 
@@ -258,21 +287,45 @@ async def create_order(payload: CreateOrderRequest):
     """
     Creates (or enriches an already-staged) print order with server-computed INR
     pricing and an NPCI-compliant dynamic UPI intent URI.
+    Always resolves UPI settlement details from the server-side vendor record.
     """
-    clean_vendor_id = os.path.basename(payload.vendor_id.strip())
+    clean_vendor_id = normalize_vendor_id(payload.vendor_id)
     if not clean_vendor_id:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="Invalid vendor_id.",
         )
 
     vendor = get_vendor_profile(clean_vendor_id)
-    vendor_vpa = (payload.vendor_vpa or "").strip() or vendor["upi_id"]
-    vendor_name = (payload.vendor_name or "").strip() or vendor["vendor_name"]
+    vendor_vpa = vendor["upi_id"]
+    vendor_name = vendor["vendor_name"]
 
     # Reuse staged batch-upload order when order_id is provided and exists
-    if payload.order_id and payload.order_id.strip() in ORDERS:
-        existing = ORDERS[payload.order_id.strip()]
+    requested_oid = (payload.order_id or "").strip()
+    if requested_oid:
+        if not ORDER_ID_REGEX.match(requested_oid):
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Invalid order_id format.",
+            )
+    if requested_oid and requested_oid in ORDERS:
+        existing = ORDERS[requested_oid]
+        if normalize_vendor_id(existing.get("vendor_id", "")) != clean_vendor_id:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Order does not belong to this vendor.",
+            )
+        existing_status = str(existing.get("status", "awaiting_payment")).lower()
+        if existing.get("cart_invalidated"):
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Cart was invalidated after a pricing mismatch. Please re-upload documents to start a new checkout.",
+            )
+        if existing_status in TERMINAL_ORDER_STATUSES or existing_status in ("paid", "printing"):
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Order '{requested_oid}' is already {existing_status}.",
+            )
         order_id = existing["order_id"]
         total_amount = round(float(existing["total_amount"]), 2)
         transaction_ref = existing.get("transaction_ref") or f"TXN_{order_id}"
@@ -293,13 +346,11 @@ async def create_order(payload: CreateOrderRequest):
             existing["auto_delete_after_print"] = bool(payload.auto_delete_after_print)
         if payload.payer_name:
             existing["payer_name"] = payload.payer_name.strip()
-        existing_status = existing.get("status", "awaiting_payment")
         if existing_status == "pending_payment":
             existing_status = "awaiting_payment"
             existing["status"] = existing_status
         existing["locked_amount"] = total_amount
-        existing["cart_invalidated"] = False
-        save_orders_to_disk()
+        save_orders_to_disk(existing)
         return {
             "order_id": order_id,
             "vendor_id": existing["vendor_id"],
@@ -332,11 +383,11 @@ async def create_order(payload: CreateOrderRequest):
         )
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=http_status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
 
-    order_id = (payload.order_id or "").strip() or f"ord_{uuid.uuid4().hex[:5]}"
+    order_id = f"ord_{uuid.uuid4().hex[:12]}"
     transaction_ref = f"TXN_{order_id}"
     color_mode = "color" if is_color_mode else "bw"
     order_orientation = (payload.orientation or "portrait").strip().lower()
@@ -351,12 +402,13 @@ async def create_order(payload: CreateOrderRequest):
     )
 
     order_payer_name = (payload.payer_name or "").strip() or "UPI Customer"
-    ORDERS[order_id] = {
+    new_order = {
         "order_id": order_id,
         "vendor_id": clean_vendor_id,
         "payer_name": order_payer_name,
         "files": [],
         "documents": [],
+        "rate_per_page": pricing.rate_per_page,
         "total_amount": pricing.total_amount,
         "pages": pricing.pages,
         "total_pages": pricing.pages * pricing.copies,
@@ -364,7 +416,7 @@ async def create_order(payload: CreateOrderRequest):
         "color_mode": color_mode,
         "page_range": (payload.page_range or "all").strip() or "all",
         "orientation": order_orientation,
-        "auto_delete_after_print": bool(payload.auto_delete_after_print),
+        "auto_delete_after_print": bool(payload.auto_delete_after_print) if payload.auto_delete_after_print is not None else False,
         "transaction_ref": transaction_ref,
         "upi_uri": upi_uri,
         "created_at": datetime.now(),
@@ -372,8 +424,8 @@ async def create_order(payload: CreateOrderRequest):
         "locked_amount": pricing.total_amount,
         "cart_invalidated": False,
     }
-    ORDERS[order_id] = order
-    save_orders_to_disk(order)
+    ORDERS[order_id] = new_order
+    save_orders_to_disk(new_order)
 
     return {
         "order_id": order_id,
@@ -397,7 +449,7 @@ async def get_order_status(order_id: str):
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
 
@@ -428,7 +480,7 @@ async def get_order_details(order_id: str):
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
     status_payload = _build_status_event_payload(order)
@@ -447,7 +499,7 @@ async def update_order_status(
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
 
@@ -463,36 +515,32 @@ async def update_order_status(
     }
     if new_status not in valid_statuses:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=http_status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid status '{new_status}'. Allowed: {sorted(list(valid_statuses))}",
         )
 
-    order["status"] = new_status
-    now_iso = datetime.now().isoformat(timespec="seconds")
-    if new_status == "printing" and not order.get("printing_started_at"):
-        order["printing_started_at"] = now_iso
-    elif new_status == "completed" and not order.get("completed_at"):
-        order["completed_at"] = now_iso
+    updated_order, err = transition_order_status(order_id, new_status)
+    if err == "not_found":
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+    if err in ("terminal_state", "invalid_transition"):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{order_id}' cannot transition to '{new_status}'.",
+        )
+    order = updated_order
 
-    # Instantly delete uploaded source files when an order completes or is cancelled
+    # Instantly delete uploaded source files only AFTER terminal status is committed in SQLite
     if new_status in ("completed", "cancelled"):
         delete_order_files(order_id, order)
-        if new_status == "completed":
-            order["payment_status"] = "COMPLETED"
-
-    ORDERS[order_id] = order
-    save_orders_to_disk(order)
 
     status_payload = _build_status_event_payload(order, new_status)
     await order_ws_manager.broadcast_to_vendor(order_id, status_payload)
     await manager.broadcast_to_vendor(order["vendor_id"], status_payload)
     _trigger_pusher(f"vendor-{order['vendor_id']}", f"order_{new_status}", status_payload)
     _trigger_pusher(f"order-{order_id}", f"order_{new_status}", status_payload)
-
-    # Ephemeral pass-through: immediately purge cancelled job; completed orders retain lightweight receipt metadata
-    if new_status == "cancelled":
-        ORDERS.pop(order_id, None)
-        save_orders_to_disk()
 
     return {
         "success": True,
@@ -506,20 +554,29 @@ async def update_order_status(
 @router.post("/{order_id}/complete")
 async def complete_order(order_id: str):
     """
-    Direct endpoint to complete an order, purge local temporary file buffers from disk,
-    broadcast completion, and evict the job from server memory (zero-database ephemeral pass-through).
+    Completes an order, purges uploaded document files from disk, broadcasts completion,
+    and retains lightweight receipt metadata in SQLite so history and revenue stats stay accurate.
     """
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order/Job '{order_id}' not found.",
         )
 
     validate_cart_and_amount(order)
-    order["status"] = "completed"
-    order["payment_status"] = "COMPLETED"
-    order["completed_at"] = datetime.now().isoformat(timespec="seconds")
+    updated_order, err = transition_order_status(order_id, "completed")
+    if err == "not_found":
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Order/Job '{order_id}' not found.",
+        )
+    if err in ("terminal_state", "invalid_transition"):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{order_id}' cannot be completed from its current status.",
+        )
+    order = updated_order
     delete_order_files(order_id, order)
 
     status_payload = _build_status_event_payload(order, "completed")
@@ -527,9 +584,6 @@ async def complete_order(order_id: str):
     await manager.broadcast_to_vendor(order["vendor_id"], status_payload)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "order_completed", status_payload)
     _trigger_pusher(f"order-{order_id}", "order_completed", status_payload)
-
-    ORDERS.pop(order_id, None)
-    save_orders_to_disk()
 
     return {
         "success": True,
@@ -543,9 +597,10 @@ async def complete_order(order_id: str):
 
 def evict_expired_orders(ttl_seconds: int = 1800) -> int:
     """
-    Automatically purges expired/stale orders older than ttl_seconds (default 30 mins)
-    and permanently deletes temporary files from disk to enforce zero-cloud-storage.
+    Automatically purges expired/stale draft orders older than ttl_seconds (min 60s)
+    and permanently deletes temporary files from disk.
     """
+    safe_ttl = max(60, int(ttl_seconds))
     now = datetime.now()
     expired_ids = []
     for oid, ord_data in list(ORDERS.items()):
@@ -560,22 +615,25 @@ def evict_expired_orders(ttl_seconds: int = 1800) -> int:
                         dt = created_raw
                     if dt.tzinfo is not None:
                         dt = dt.replace(tzinfo=None)
-                    if (now - dt).total_seconds() > ttl_seconds:
+                    if (now - dt).total_seconds() > safe_ttl:
                         expired_ids.append(oid)
                 except Exception:
                     pass
+    evicted = 0
     for oid in expired_ids:
-        delete_order_files(oid, ORDERS.get(oid))
+        fresh = ORDERS.get(oid)
+        if not fresh or str(fresh.get("status") or "").lower() not in ("awaiting_payment", "pending_payment", "cancelled"):
+            continue
         ORDERS.pop(oid, None)
-    if expired_ids:
-        save_orders_to_disk()
-    return len(expired_ids)
+        delete_order_files(oid, fresh)
+        evicted += 1
+    return evicted
 
 
 @router.post("/evict-expired")
 @router.post("/cleanup")
-async def trigger_eviction(ttl_seconds: int = 1800):
-    """Triggers eviction of expired in-memory jobs and temporary file buffers."""
+async def trigger_eviction(ttl_seconds: int = Query(default=1800, ge=60)):
+    """Triggers eviction of expired draft jobs and temporary file buffers."""
     evicted_count = evict_expired_orders(ttl_seconds)
     return {
         "success": True,
@@ -594,15 +652,32 @@ async def select_cash_order(order_id: str):
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
-    validate_cart_and_amount(order)
-    if order.get("status") in ("paid", "completed", "cancelled"):
+    curr_status = str(order.get("status") or "").lower()
+    if curr_status in ("paid", "printing", "completed", "cancelled", "rejected", "upi_claimed"):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Order '{order_id}' is already {order.get('status')}.",
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{order_id}' is already {curr_status}.",
         )
+    if curr_status == "pending_cash" and order.get("token_code"):
+        if order.get("cart_invalidated"):
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Cart modified after payment initiation. Please restart checkout.",
+            )
+        summary = _format_order_summary(order_id, order)
+        return {
+            "success": True,
+            "order_id": order_id,
+            "status": "pending_cash",
+            "payment_method": "cash",
+            "token_code": order["token_code"],
+            "payer_name": order.get("payer_name"),
+            "order": summary,
+        }
+    validate_cart_and_amount(order)
 
     # 4-digit numeric pickup token code
     token_code = str(random.randint(1000, 9999))
@@ -641,7 +716,7 @@ async def select_cash_order(order_id: str):
             order["vendor_id"],
             title="🚨 New Print Job (Cash)",
             body=f"Order #{order_id[:8]} • ₹{cash_event['total_amount']}",
-            data=cash_event,
+            data={**cash_event, "event": "cash_selected"},
         )
 
     return {
@@ -664,18 +739,19 @@ async def confirm_cash_order(order_id: str):
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
-    validate_cart_and_amount(order)
-    if order.get("status") == "cancelled":
+    if str(order.get("status") or "").lower() in TERMINAL_ORDER_STATUSES:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Order '{order_id}' was cancelled.",
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{order_id}' is already {order.get('status')}.",
         )
+    validate_cart_and_amount(order)
 
     paid_at = datetime.now().isoformat(timespec="seconds")
     order["status"] = "paid"
+    order["payment_status"] = "PAID"
     order["payment_method"] = "cash"
     order["paid_at"] = paid_at
     token = order.get("token_code", "Cash")
@@ -692,6 +768,7 @@ async def confirm_cash_order(order_id: str):
         "order_id": order_id,
         "vendor_id": order["vendor_id"],
         "status": "paid",
+        "payment_status": "PAID",
         "payment_method": "cash",
         "paid_at": paid_at,
         "payer_name": order["payer_name"],
@@ -791,12 +868,18 @@ async def list_orders(
     Returns list of orders across the system or filtered by status ('completed', 'paid', etc.)
     and/or vendor_id, sorted newest-first.
     """
-    clean_vendor_id = os.path.basename(vendor_id.strip()) if vendor_id else None
+    vendor_filter_provided = vendor_id is not None
+    clean_vendor_id = normalize_vendor_id(vendor_id) if vendor_filter_provided else None
+    if vendor_filter_provided and not clean_vendor_id:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Invalid vendor_id filter.",
+        )
     target_status = status.strip().lower() if status else None
     results = []
 
     for oid, order in ORDERS.items():
-        if clean_vendor_id and order.get("vendor_id") != clean_vendor_id:
+        if clean_vendor_id and normalize_vendor_id(order.get("vendor_id", "")) != clean_vendor_id:
             continue
         if target_status and order.get("status", "").lower() != target_status:
             continue
@@ -812,6 +895,7 @@ async def list_orders(
 @router.get("/vendor/{vendor_id}")
 async def get_vendor_active_orders(
     vendor_id: str,
+    request: Request,
     status: Optional[str] = Query(default=None),
 ):
     """
@@ -819,18 +903,22 @@ async def get_vendor_active_orders(
     Allows Flutter vendor app to immediately populate its queue on launch/reconnect.
     Optionally filters by status if provided.
     """
-    clean_vendor_id = os.path.basename(vendor_id.strip())
+    verify_vendor_session(vendor_id, request)
+    clean_vendor_id = normalize_vendor_id(vendor_id)
     target_status = status.strip().lower() if status else None
     orders_list = []
 
     for oid, order in ORDERS.items():
-        if order.get("vendor_id") != clean_vendor_id:
+        if normalize_vendor_id(order.get("vendor_id", "")) != clean_vendor_id:
             continue
         curr_status = (order.get("status") or "").lower()
         if target_status:
             if curr_status != target_status:
                 continue
         else:
+            # Exclude terminal orders even if payment_status was previously claimed/cash
+            if curr_status in TERMINAL_ORDER_STATUSES:
+                continue
             # Only active orders requiring vendor action: paid, pending_cash, cash_at_counter, upi_claimed, paid_queued, printing, or PAYMENT_CLAIMED / CASH_AT_COUNTER
             # Unpaid draft uploads ('awaiting_payment', 'pending_payment') are excluded.
             if curr_status not in ("paid", "pending_cash", "cash_at_counter", "upi_claimed", "paid_queued", "printing") and order.get("payment_status") not in ("PAYMENT_CLAIMED", "UPI_CLAIMED", "CASH_AT_COUNTER"):
@@ -845,16 +933,17 @@ async def get_vendor_active_orders(
 
 
 @router.get("/vendor/{vendor_id}/history")
-async def get_vendor_order_history(vendor_id: str):
+async def get_vendor_order_history(vendor_id: str, request: Request):
     """
     Returns completed print orders for a given vendor, sorted newest-first with
     UPI payer name and payment timestamps for the vendor app History tab.
     """
-    clean_vendor_id = os.path.basename(vendor_id.strip())
+    verify_vendor_session(vendor_id, request)
+    clean_vendor_id = normalize_vendor_id(vendor_id)
     history = [
         _format_order_summary(oid, order)
         for oid, order in ORDERS.items()
-        if order.get("vendor_id") == clean_vendor_id
+        if normalize_vendor_id(order.get("vendor_id", "")) == clean_vendor_id
         and (order.get("status") or "").lower() == "completed"
     ]
     history.sort(
@@ -865,10 +954,10 @@ async def get_vendor_order_history(vendor_id: str):
 
 
 @router.delete("/vendor/{vendor_id}/history")
-async def delete_vendor_order_history_alias(vendor_id: str):
+async def delete_vendor_order_history_alias(vendor_id: str, request: Request):
     """Alias for deleting vendor order history on the orders router."""
     from app.api.routes_vendor import delete_vendor_history
-    return await delete_vendor_history(vendor_id)
+    return await delete_vendor_history(vendor_id, request)
 
 
 @router.get("/{order_id}/payment-info")
@@ -880,14 +969,12 @@ async def get_payment_info(order_id: str):
     order = ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order/Job '{order_id}' not found.",
         )
 
     validate_cart_and_amount(order)
-    clean_vendor_id = os.path.basename(order.get("vendor_id", "").strip())
-    if not clean_vendor_id:
-        clean_vendor_id = "kiosk"
+    clean_vendor_id = normalize_vendor_id(order.get("vendor_id", "")) or "kiosk"
     vendor = get_vendor_profile(clean_vendor_id)
     shop_name = vendor.get("vendor_name") or f"{clean_vendor_id.capitalize()}'s Print Shop"
     upi_id = vendor.get("upi_id") or DEFAULT_VENDOR_UPI_ID
@@ -897,9 +984,14 @@ async def get_payment_info(order_id: str):
         "PAID" if order.get("status") == "paid" else "PENDING_PAYMENT"
     )
     utr_number = order.get("utr_number") or order.get("utr")
-
-    encoded_shop = urllib.parse.quote(shop_name)
-    upi_uri = f"upi://pay?pa={upi_id}&pn={encoded_shop}&am={amount:.2f}&cu=INR&tn=PrintPulse-{short_id}"
+    transaction_ref = order.get("transaction_ref") or f"TXN_{order_id}"
+    upi_uri = build_upi_uri(
+        vendor_vpa=upi_id,
+        vendor_name=shop_name,
+        total_amount=amount,
+        order_id=order_id,
+        transaction_ref=transaction_ref,
+    )
 
     return {
         "job_id": order_id,
@@ -923,11 +1015,19 @@ async def claim_paid_order(
     Allows customer to claim payment made via UPI app with optional 12-digit UTR number.
     Transitions payment_status to 'PAYMENT_CLAIMED' and broadcasts real-time alert to vendor.
     """
-    order = ORDERS.get(order_id)
+    clean_order_id = os.path.basename(order_id.strip())
+    order = ORDERS.get(clean_order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order/Job '{order_id}' not found.",
+        )
+
+    curr_status = str(order.get("status") or "").lower()
+    if curr_status in TERMINAL_ORDER_STATUSES or curr_status in ("paid", "printing"):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{clean_order_id}' is already {curr_status}.",
         )
 
     submitted_amount = payload.amount if payload and payload.amount is not None else None
@@ -941,15 +1041,15 @@ async def claim_paid_order(
     if payload and payload.payer_name and payload.payer_name.strip():
         order["payer_name"] = payload.payer_name.strip()
 
-    ORDERS[order_id] = order
+    ORDERS[clean_order_id] = order
     save_orders_to_disk(order)
-    summary = _format_order_summary(order_id, order)
+    summary = _format_order_summary(clean_order_id, order)
 
     claim_event = {
         "event": "payment-claimed",
         "type": "payment-claimed",
-        "order_id": order_id,
-        "job_id": order_id,
+        "order_id": clean_order_id,
+        "job_id": clean_order_id,
         "vendor_id": order["vendor_id"],
         "payment_status": "PAYMENT_CLAIMED",
         "status": "UPI_CLAIMED",
@@ -959,17 +1059,16 @@ async def claim_paid_order(
         "auto_delete_after_print": bool(order.get("auto_delete_after_print", False)),
         "order": summary,
     }
-    # Broadcast to vendor live queue (triggers notification in vendor app)
     await manager.broadcast_to_vendor(order["vendor_id"], claim_event)
-    # Broadcast to customer live tracker
-    await order_ws_manager.broadcast_to_vendor(order_id, claim_event)
+    await order_ws_manager.broadcast_to_vendor(clean_order_id, claim_event)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "payment-claimed", claim_event)
-    _trigger_pusher(f"order-{order_id}", "payment-claimed", claim_event)
+    _trigger_pusher(f"order-{clean_order_id}", "payment-claimed", claim_event)
     if not manager.is_connected(order["vendor_id"]):
+        utr_label = f" • UTR: {utr}" if utr else ""
         trigger_fcm_notification(
             order["vendor_id"],
             title="💰 Payment Claimed (UPI)",
-            body=f"Order #{order_id[:8]} • ₹{claim_event['amount']} • UTR: {claim_event['utr_number']}",
+            body=f"Order #{clean_order_id[:8]} • ₹{claim_event['amount']}{utr_label}",
             data=claim_event,
         )
 
@@ -977,8 +1076,8 @@ async def claim_paid_order(
         "success": True,
         "status": "success",
         "payment_status": "PAYMENT_CLAIMED",
-        "job_id": order_id,
-        "order_id": order_id,
+        "job_id": clean_order_id,
+        "order_id": clean_order_id,
         "utr_number": utr,
         "order": summary,
     }
@@ -1006,14 +1105,15 @@ async def verify_order_payment(
     order = ORDERS.get(clean_order_id) or ORDERS.get(order_id)
     if not order:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
 
+    curr_status = str(order.get("status") or "").lower()
+
     # Handle explicit rejection
     if payload and payload.approved is False:
-        # Idempotent return if already marked rejected
-        if order.get("payment_status") == "REJECTED" or order.get("status") == "rejected":
+        if order.get("payment_status") == "REJECTED" or curr_status == "rejected":
             summary = _format_order_summary(clean_order_id, order)
             return {
                 "status": "rejected",
@@ -1024,10 +1124,19 @@ async def verify_order_payment(
                 "vendor_id": order["vendor_id"],
                 "order": summary,
             }
+        if curr_status in ("paid", "printing", "completed", "cancelled"):
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Order '{clean_order_id}' is already {curr_status} and cannot be rejected.",
+            )
 
-        order["payment_status"] = "REJECTED"
-        order["status"] = "rejected"
-        save_orders_to_disk()
+        updated, err = transition_order_status(clean_order_id, "rejected", {"payment_status": "REJECTED"})
+        if err:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Order '{clean_order_id}' cannot be rejected.",
+            )
+        order = updated
         summary = _format_order_summary(clean_order_id, order)
         reject_event = {
             "event": "payment-verified",
@@ -1050,6 +1159,7 @@ async def verify_order_payment(
             "order": summary,
         }
         await manager.broadcast_to_vendor(order["vendor_id"], reject_event)
+        await manager.broadcast_to_vendor(order["vendor_id"], rejected_status_event)
         await order_ws_manager.broadcast_to_vendor(clean_order_id, reject_event)
         _trigger_pusher(f"vendor-{order['vendor_id']}", "payment-verified", reject_event)
         _trigger_pusher(f"order-{clean_order_id}", "payment-verified", reject_event)
@@ -1064,59 +1174,74 @@ async def verify_order_payment(
             "order": summary,
         }
 
-    if order.get("status") == "cancelled":
+    if curr_status in ("cancelled", "rejected", "printing", "completed"):
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Order '{order_id}' was cancelled and cannot be marked paid.",
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{clean_order_id}' is already {curr_status} and cannot be marked paid.",
         )
 
-    # Strict Cart & Amount Validation: compare submitted amount against server-side re-calculation
+    # Strict Cart & Amount Validation
     submitted_amount = payload.amount if payload and payload.amount is not None else None
-    if submitted_amount is not None:
-        validate_cart_and_amount(order, submitted_amount=submitted_amount)
-    else:
-        # Vendor terminal verification: check if cart was invalidated or cancelled
-        if order.get("status") == "cancelled" or order.get("cart_invalidated"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cart modified after payment initiation. Please restart checkout.",
-            )
+    validate_cart_and_amount(order, submitted_amount=submitted_amount)
 
-    already_paid = order.get("status") == "paid"
+    already_paid = curr_status == "paid"
+    if already_paid:
+        summary = _format_order_summary(clean_order_id, order)
+        return {
+            "status": "paid",
+            "payment_status": "PAID",
+            "approved": True,
+            "already_paid": True,
+            "order_id": clean_order_id,
+            "job_id": clean_order_id,
+            "vendor_id": order["vendor_id"],
+            "order": summary,
+        }
+
     paid_at = datetime.now().isoformat(timespec="seconds")
-    order["status"] = "paid"
-    order["payment_status"] = "PAID"
-    order["payment_method"] = "upi"
-    if not order.get("paid_at"):
-        order["paid_at"] = paid_at
+    extra_updates = {
+        "payment_status": "PAID",
+        "payment_method": "upi",
+        "paid_at": order.get("paid_at") or paid_at,
+    }
     payer_name = None
     if payload:
         raw_utr = payload.utr_number or payload.utr
         if raw_utr:
-            order["utr"] = raw_utr.strip()
-            order["utr_number"] = raw_utr.strip()
+            extra_updates["utr"] = raw_utr.strip()
+            extra_updates["utr_number"] = raw_utr.strip()
         if payload.transaction_ref:
-            order["transaction_ref"] = payload.transaction_ref.strip()
-        order["verified_by"] = payload.verified_by
+            extra_updates["transaction_ref"] = payload.transaction_ref.strip()
+        extra_updates["verified_by"] = payload.verified_by
         if payload.payer_name and payload.payer_name.strip():
             payer_name = payload.payer_name.strip()
         elif payload.payer_vpa and payload.payer_vpa.strip():
             payer_name = payload.payer_vpa.strip().split("@")[0].replace(".", " ").title()
 
     if payer_name:
-        order["payer_name"] = payer_name
+        extra_updates["payer_name"] = payer_name
     elif not order.get("payer_name"):
-        order["payer_name"] = "UPI Customer"
+        extra_updates["payer_name"] = "UPI Customer"
 
-    ORDERS[order_id] = order
-    save_orders_to_disk(order)
-    summary = _format_order_summary(order_id, order)
+    updated, err = transition_order_status(clean_order_id, "paid", extra_updates)
+    if err in ("terminal_state", "invalid_transition"):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Order '{clean_order_id}' cannot be marked paid from its current status.",
+        )
+    if err == "not_found" or not updated:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{clean_order_id}' not found.",
+        )
+    order = updated
+    summary = _format_order_summary(clean_order_id, order)
     event_payload = _build_paid_event_payload(order)
     verified_event = {
         "event": "payment-verified",
         "type": "payment-verified",
-        "order_id": order_id,
-        "job_id": order_id,
+        "order_id": clean_order_id,
+        "job_id": clean_order_id,
         "vendor_id": order["vendor_id"],
         "status": "paid",
         "payment_status": "PAID",
@@ -1124,29 +1249,25 @@ async def verify_order_payment(
         "order": summary,
     }
 
-    # Broadcast to vendor and customer channels
     await manager.broadcast_to_vendor(order["vendor_id"], event_payload)
-    await manager.broadcast_to_vendor(order["vendor_id"], verified_event)
-    await order_ws_manager.broadcast_to_vendor(order_id, {**event_payload, "event": "order_paid", "type": "payment-verified"})
-    await order_ws_manager.broadcast_to_vendor(order_id, verified_event)
+    await order_ws_manager.broadcast_to_vendor(clean_order_id, verified_event)
     _trigger_pusher(f"vendor-{order['vendor_id']}", "new-job", event_payload)
-    _trigger_pusher(f"vendor-{order['vendor_id']}", "payment-verified", verified_event)
-    _trigger_pusher(f"order-{order_id}", "payment-verified", verified_event)
+    _trigger_pusher(f"order-{clean_order_id}", "payment-verified", verified_event)
     if not manager.is_connected(order["vendor_id"]):
         trigger_fcm_notification(
             order["vendor_id"],
             title="✅ Order Paid & Ready to Print",
-            body=f"Order #{order_id[:8]} • ₹{event_payload.get('order', {}).get('total_amount', '')}",
-            data=event_payload,
+            body=f"Order #{clean_order_id[:8]} • ₹{event_payload.get('order', {}).get('total_amount', '')}",
+            data={**event_payload, "event": "order_paid"},
         )
 
     return {
         "status": "paid",
         "payment_status": "PAID",
         "approved": True,
-        "already_paid": already_paid,
-        "order_id": order_id,
-        "job_id": order_id,
+        "already_paid": False,
+        "order_id": clean_order_id,
+        "job_id": clean_order_id,
         "vendor_id": order["vendor_id"],
         "order": summary,
     }
@@ -1157,7 +1278,15 @@ async def websocket_order_status(websocket: WebSocket, order_id: str):
     await order_ws_manager.connect(order_id, websocket)
     try:
         order = ORDERS.get(order_id)
-        if order and order.get("status") in ("paid", "printing", "completed", "cancelled"):
+        if order and str(order.get("status") or "").lower() in (
+            "paid",
+            "printing",
+            "completed",
+            "cancelled",
+            "rejected",
+            "pending_cash",
+            "upi_claimed",
+        ):
             await websocket.send_json(_build_status_event_payload(order))
 
         while True:

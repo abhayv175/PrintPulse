@@ -705,7 +705,8 @@ void main() {
     await tester.tap(find.text('PRINT'));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('Print Error: Exception: HTTP 404'), findsOneWidget);
+    expect(find.textContaining('Print Error:'), findsOneWidget);
+    expect(find.textContaining('HTTP 404'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -1907,10 +1908,7 @@ void main() {
     activeVendorIdNotifier.value = 'kiosk_vendor_99';
     activeShopUrlNotifier.value = 'https://jh0yc.aiccloud.online/shop/kiosk_vendor_99';
 
-    await tester.pumpWidget(const PrintPulseVendorApp(
-      initialVendorId: 'kiosk_vendor_99',
-      initialShopUrl: 'https://jh0yc.aiccloud.online/shop/kiosk_vendor_99',
-    ));
+    await tester.pumpWidget(const PrintPulseVendorApp());
     await tester.pumpAndSettle();
 
     expect(find.byType(DashboardScreen), findsOneWidget);

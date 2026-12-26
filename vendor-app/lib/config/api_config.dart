@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'google_auth_config.dart';
 
 class ApiConfig {
@@ -49,30 +50,84 @@ class ApiConfig {
   static String get webSocketUrl =>
       isSecure ? 'wss://$baseHost' : 'ws://$baseHost';
 
-  static final RegExp _localHostPattern =
-      RegExp(r'(192\.168\.\d+\.\d+|localhost|127\.0\.0\.1|10\.0\.2\.2)');
   static final RegExp _legacyUrlPrefixPattern =
       RegExp(r'https?://(192\.168\.\d+\.\d+|localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?');
   static final RegExp _legacyHostWithPortPattern =
       RegExp(r'(192\.168\.\d+\.\d+|localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?');
 
-  /// Returns true when [value] contains a local/stale IP or localhost reference other than [hostIp].
+  static String _seg(String value) => Uri.encodeComponent(value);
+
+  /// Builds HTTP headers with Authorization: Bearer when a vendor session token is stored
+  /// and the target endpoint uses HTTPS (never sends bearer tokens over cleartext HTTP).
+  static Future<Map<String, String>> authHeaders({
+    Map<String, String>? base,
+    Uri? targetUri,
+  }) async {
+    final headers = <String, String>{...?base};
+    final bool useHttps = targetUri != null
+        ? targetUri.scheme.toLowerCase() == 'https'
+        : isSecure;
+    if (!useHttps) {
+      return headers;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('session_token')?.trim() ?? '';
+      if (token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+    } catch (_) {}
+    return headers;
+  }
+
+  /// Returns true when [value] targets a local/stale origin (scheme, host, or port)
+  /// different from the active backend origin.
   static bool hasOutdatedLocalHost(String value) {
     if (value.isEmpty) return false;
-    if (value.contains('192.168.') ||
-        value.contains('localhost') ||
-        value.contains('127.0.0.1') ||
-        value.contains('10.0.2.2')) {
-      return true;
+    final hasScheme = value.contains('://');
+    final parsed = Uri.tryParse(hasScheme ? value : 'http://$value');
+    final host = (parsed?.host ?? value).toLowerCase();
+    final isLocalHost = host == 'localhost' ||
+        host == '127.0.0.1' ||
+        host == '10.0.2.2' ||
+        host.startsWith('192.168.');
+    if (!isLocalHost) return false;
+
+    final base = Uri.parse(restBaseUrl);
+    final activeHost = base.host.toLowerCase();
+    if (host != activeHost) return true;
+    if (parsed == null) return false;
+
+    final basePort = base.hasPort
+        ? base.port
+        : (base.scheme == 'https' ? 443 : 80);
+    if (!hasScheme) {
+      return parsed.hasPort && parsed.port != basePort;
     }
-    return _localHostPattern
-        .allMatches(value)
-        .any((match) => match.group(0) != hostIp);
+
+    final parsedPort = parsed.hasPort
+        ? parsed.port
+        : (parsed.scheme == 'https' ? 443 : 80);
+    return parsed.scheme.toLowerCase() != base.scheme.toLowerCase() ||
+        parsedPort != basePort;
   }
 
   /// Replaces outdated local/stale host references with the active cloud host.
   static String normalizeLegacyHost(String value) {
     if (value.isEmpty || !hasOutdatedLocalHost(value)) return value;
+    final parsed = Uri.tryParse(value);
+    if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+      final base = Uri.parse(restBaseUrl);
+      return Uri(
+        scheme: base.scheme,
+        userInfo: parsed.userInfo,
+        host: base.host,
+        port: base.hasPort ? base.port : null,
+        path: parsed.path,
+        query: parsed.hasQuery ? parsed.query : null,
+        fragment: parsed.hasFragment ? parsed.fragment : null,
+      ).toString();
+    }
     var result = value.replaceAll(_legacyUrlPrefixPattern, restBaseUrl);
     result = result.replaceAll(_legacyHostWithPortPattern, baseHost);
     return result;
@@ -103,9 +158,12 @@ class ApiConfig {
               final map = jsonDecode(raw);
               if (map is Map && map['service'] == 'printpulse' && map['ip'] != null) {
                 final discoveredIp = map['ip'].toString().trim();
-                if (discoveredIp.isNotEmpty && !completer.isCompleted) {
-                  hostIp = discoveredIp;
-                  completer.complete(discoveredIp);
+                final parsedAddr = InternetAddress.tryParse(discoveredIp);
+                if (parsedAddr != null &&
+                    parsedAddr.type == InternetAddressType.IPv4 &&
+                    !completer.isCompleted) {
+                  hostIp = parsedAddr.address;
+                  completer.complete(parsedAddr.address);
                 }
               }
             } catch (_) {}
@@ -113,15 +171,18 @@ class ApiConfig {
         }
       });
 
-      Timer(Duration(milliseconds: timeoutMs), () {
+      final timer = Timer(Duration(milliseconds: timeoutMs), () {
         if (!completer.isCompleted) {
           completer.complete(null);
         }
       });
 
-      final result = await completer.future;
-      await sub.cancel();
-      return result;
+      try {
+        return await completer.future;
+      } finally {
+        timer.cancel();
+        await sub.cancel();
+      }
     } catch (_) {
       return null;
     } finally {
@@ -147,25 +208,25 @@ class ApiConfig {
 
   // Cancel Order Endpoint
   static Uri cancelOrderUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/documents/orders/$orderId/cancel');
+      Uri.parse('$restBaseUrl/api/documents/orders/${_seg(orderId)}/cancel');
 
   // Pre-processed Print-Ready PDF & Download Endpoints
   static Uri printReadyDocumentUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/documents/$orderId/print-ready');
+      Uri.parse('$restBaseUrl/api/documents/${_seg(orderId)}/print-ready');
 
   static Uri downloadDocumentUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/documents/$orderId/download');
+      Uri.parse('$restBaseUrl/api/documents/${_seg(orderId)}/download');
 
   // Vendor Active Orders List
   static Uri vendorOrdersUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/orders/vendor/$vendorId');
+      Uri.parse('$restBaseUrl/api/orders/vendor/${_seg(vendorId)}');
 
   // Vendor Completed Orders History
   static Uri vendorHistoryUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/history');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/history');
 
   static Uri deleteVendorHistoryUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/history');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/history');
 
   static Uri orderHistoryUri({String? vendorId, String? status = 'completed'}) {
     final query = <String, String>{};
@@ -180,57 +241,57 @@ class ApiConfig {
 
   // Payment Verification Endpoint (Manual Approval Fallback)
   static Uri verifyPaymentUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/orders/$orderId/verify-payment');
+      Uri.parse('$restBaseUrl/api/orders/${_seg(orderId)}/verify-payment');
 
   static Uri rejectOrderPaymentUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/orders/$orderId/reject');
+      Uri.parse('$restBaseUrl/api/orders/${_seg(orderId)}/reject');
 
   // Zero-Fee UPI & Job Payment Endpoints
   static Uri jobPaymentInfoUri(String jobId) =>
-      Uri.parse('$restBaseUrl/api/jobs/$jobId/payment-info');
+      Uri.parse('$restBaseUrl/api/jobs/${_seg(jobId)}/payment-info');
 
   static Uri claimPaidJobUri(String jobId) =>
-      Uri.parse('$restBaseUrl/api/jobs/$jobId/claim-paid');
+      Uri.parse('$restBaseUrl/api/jobs/${_seg(jobId)}/claim-paid');
 
   static Uri verifyJobPaymentUri(String jobId) =>
-      Uri.parse('$restBaseUrl/api/jobs/$jobId/verify-payment');
+      Uri.parse('$restBaseUrl/api/jobs/${_seg(jobId)}/verify-payment');
 
   static Uri patchVendorUpiUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendors/$vendorId/upi');
+      Uri.parse('$restBaseUrl/api/vendors/${_seg(vendorId)}/upi');
 
   static Uri onboardVendorUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendors/$vendorId/onboard');
+      Uri.parse('$restBaseUrl/api/vendors/${_seg(vendorId)}/onboard');
 
   // Cash Payment Endpoints
   static Uri selectCashUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/orders/$orderId/select-cash');
+      Uri.parse('$restBaseUrl/api/orders/${_seg(orderId)}/select-cash');
 
   static Uri confirmCashUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/orders/$orderId/confirm-cash');
+      Uri.parse('$restBaseUrl/api/orders/${_seg(orderId)}/confirm-cash');
 
   // Order Status Lifecycle Update Endpoint
   static Uri updateOrderStatusUri(String orderId) =>
-      Uri.parse('$restBaseUrl/api/orders/$orderId/status');
+      Uri.parse('$restBaseUrl/api/orders/${_seg(orderId)}/status');
 
   // Vendor Profile & UPI VPA Endpoints
   static Uri vendorProfileUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/profile');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/profile');
 
   static Uri updateVendorUpiUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/upi');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/upi');
 
   // Vendor Pricing & Stats Endpoints
   static Uri vendorPricingUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/pricing');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/pricing');
 
   static Uri vendorStatsUri(String vendorId) =>
-      Uri.parse('$restBaseUrl/api/vendor/$vendorId/stats');
+      Uri.parse('$restBaseUrl/api/vendor/${_seg(vendorId)}/stats');
 
   // WebSocket URL for Vendor
   static String vendorWebSocketUrl(String vendorId) =>
-      '$webSocketUrl/ws/vendor/$vendorId';
+      '$webSocketUrl/ws/vendor/${_seg(vendorId)}';
 
   // Customer Shop Web Portal URL
   static String customerShopUrl(String vendorId) =>
-      '$restBaseUrl/shop/$vendorId';
+      '$restBaseUrl/shop/${_seg(vendorId)}';
 }

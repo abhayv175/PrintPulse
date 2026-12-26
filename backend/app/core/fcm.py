@@ -4,6 +4,7 @@ import json
 import time
 import logging
 import asyncio
+import threading
 from typing import Optional, Dict, Any, Tuple
 
 logger = logging.getLogger("fcm")
@@ -12,6 +13,23 @@ _cached_token: Optional[str] = None
 _token_expiry: float = 0.0
 _cached_project_id: Optional[str] = None
 _missing_credentials_warned = False
+_background_tasks: set = set()
+_token_lock = threading.Lock()
+
+
+def _invalidate_cached_token(failed_token: Optional[str] = None) -> None:
+    global _cached_token, _token_expiry
+    with _token_lock:
+        if failed_token is not None and _cached_token != failed_token:
+            return
+        _cached_token = None
+        _token_expiry = 0.0
+
+
+def _invalidate_and_refresh_token(failed_token: str) -> Optional[Tuple[str, str]]:
+    """Worker-thread helper so lock contention never blocks the asyncio event loop."""
+    _invalidate_cached_token(failed_token)
+    return get_fcm_access_token()
 
 
 def find_service_account_path() -> Optional[str]:
@@ -85,23 +103,30 @@ def _generate_jwt_and_fetch_token(sa_dict: Dict[str, Any]) -> Optional[Tuple[str
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
     signing_input = header + b"." + payload
 
-    with tempfile.NamedTemporaryFile("w", delete=False) as kf:
-        kf.write(private_key)
-        kpath = kf.name
-
+    kpath = None
     try:
+        with tempfile.NamedTemporaryFile("w", delete=False) as kf:
+            kpath = kf.name
+            kf.write(private_key)
         proc = subprocess.Popen(
             ["openssl", "dgst", "-sha256", "-sign", kpath],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        sig, err = proc.communicate(input=signing_input)
-    finally:
         try:
-            os.remove(kpath)
-        except OSError:
-            pass
+            sig, err = proc.communicate(input=signing_input, timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            logger.warning("FCM: openssl signing timed out after 10s; process killed.")
+            return None
+    finally:
+        if kpath:
+            try:
+                os.remove(kpath)
+            except OSError:
+                pass
 
     if proc.returncode != 0:
         logger.warning(f"FCM: openssl signing failed: {err.decode('utf-8', errors='ignore')}")
@@ -135,63 +160,121 @@ def get_fcm_access_token() -> Optional[Tuple[str, str]]:
     """
     global _cached_token, _token_expiry, _cached_project_id, _missing_credentials_warned
 
-    # Return cached token if valid (buffered by 90 seconds)
-    if _cached_token and _cached_project_id and time.time() < (_token_expiry - 90):
-        return _cached_token, _cached_project_id
+    with _token_lock:
+        # Return cached token if valid (buffered by 90 seconds)
+        if _cached_token and _cached_project_id and time.time() < (_token_expiry - 90):
+            return _cached_token, _cached_project_id
 
-    # Check for direct JSON string in env
-    env_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON")
-    key_path = find_service_account_path()
+        # Check for direct JSON string in env
+        env_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON")
+        key_path = find_service_account_path()
 
-    if not key_path and not env_json:
-        if not _missing_credentials_warned:
-            logger.info(
-                "FCM: No service account JSON found. Push notifications to killed apps will be skipped "
-                "until service-account.json is provided in backend/."
+        if not key_path and not env_json:
+            if not _missing_credentials_warned:
+                logger.info(
+                    "FCM: No service account JSON found. Push notifications to killed apps will be skipped "
+                    "until service-account.json is provided in backend/."
+                )
+                _missing_credentials_warned = True
+            return None
+
+        # First attempt: standard google-auth library
+        try:
+            from google.oauth2 import service_account
+            from google.auth.transport.requests import Request
+
+            scopes = ["https://www.googleapis.com/auth/firebase.messaging"]
+
+            if key_path:
+                creds = service_account.Credentials.from_service_account_file(
+                    key_path, scopes=scopes
+                )
+            else:
+                info = json.loads(env_json)
+                creds = service_account.Credentials.from_service_account_info(
+                    info, scopes=scopes
+                )
+
+            creds.refresh(Request())
+            _cached_token = creds.token
+            _token_expiry = (
+                creds.expiry.timestamp() if creds.expiry else (time.time() + 3500)
             )
-            _missing_credentials_warned = True
+            _cached_project_id = creds.project_id or "printpulse-abhayv175"
+            return _cached_token, _cached_project_id
+        except Exception as e:
+            logger.debug(f"FCM: google-auth failed or unavailable ({e}); trying openssl JWT fallback...")
+
+        # Second attempt: standard library + openssl JWT fallback
+        sa_info = _get_sa_info(key_path, env_json)
+        if sa_info:
+            try:
+                token_res = _generate_jwt_and_fetch_token(sa_info)
+                if token_res:
+                    _cached_token, _cached_project_id, _token_expiry = token_res
+                    return _cached_token, _cached_project_id
+            except Exception as e:
+                logger.warning(f"FCM: Fallback JWT signing failed: {e}")
+
+        logger.warning("FCM: Failed to obtain OAuth2 access token via both google-auth and fallback.")
         return None
 
-    # First attempt: standard google-auth library
+
+async def _post_fcm_payload(url: str, headers: Dict[str, str], message_payload: Dict[str, Any]) -> Tuple[int, str]:
     try:
-        from google.oauth2 import service_account
-        from google.auth.transport.requests import Request
+        import httpx
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(url, headers=headers, json=message_payload)
+            return resp.status_code, resp.text
+    except ImportError:
+        import urllib.request
+        import urllib.error
 
-        scopes = ["https://www.googleapis.com/auth/firebase.messaging"]
-
-        if key_path:
-            creds = service_account.Credentials.from_service_account_file(
-                key_path, scopes=scopes
+        def _sync_send() -> Tuple[int, str]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(message_payload).encode("utf-8"),
+                headers=headers,
             )
-        else:
-            info = json.loads(env_json)
-            creds = service_account.Credentials.from_service_account_info(
-                info, scopes=scopes
-            )
+            try:
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    return resp.status, resp.read().decode("utf-8", errors="ignore")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode("utf-8", errors="ignore")
 
-        creds.refresh(Request())
-        _cached_token = creds.token
-        _token_expiry = (
-            creds.expiry.timestamp() if creds.expiry else (time.time() + 3500)
-        )
-        _cached_project_id = creds.project_id or "printpulse-abhayv175"
-        return _cached_token, _cached_project_id
-    except Exception as e:
-        logger.debug(f"FCM: google-auth failed or unavailable ({e}); trying openssl JWT fallback...")
+        return await asyncio.to_thread(_sync_send)
 
-    # Second attempt: standard library + openssl JWT fallback
-    sa_info = _get_sa_info(key_path, env_json)
-    if sa_info:
-        try:
-            token_res = _generate_jwt_and_fetch_token(sa_info)
-            if token_res:
-                _cached_token, _cached_project_id, _token_expiry = token_res
-                return _cached_token, _cached_project_id
-        except Exception as e:
-            logger.warning(f"FCM: Fallback JWT signing failed: {e}")
 
-    logger.warning("FCM: Failed to obtain OAuth2 access token via both google-auth and fallback.")
-    return None
+def _compact_fcm_data(title: str, body: str, data: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Builds a compact FCM data payload guaranteed to stay well under the 4 KB limit."""
+    sanitized_data: Dict[str, str] = {
+        "title": str(title)[:200],
+        "body": str(body)[:400],
+        "click_action": "FLUTTER_NOTIFICATION_CLICK",
+    }
+    if not data:
+        return sanitized_data
+    allowed_scalar_keys = (
+        "event",
+        "type",
+        "order_id",
+        "job_id",
+        "vendor_id",
+        "status",
+        "payment_status",
+        "payment_method",
+        "total_amount",
+        "amount",
+        "token_code",
+        "pages",
+        "total_pages",
+        "copies",
+    )
+    for k in allowed_scalar_keys:
+        val = data.get(k)
+        if val is not None and not isinstance(val, (dict, list)):
+            sanitized_data[k] = str(val)[:200]
+    return sanitized_data
 
 
 async def send_fcm_message(
@@ -206,24 +289,12 @@ async def send_fcm_message(
     Configured with high priority, custom 'new_job' sound, and channel 'printpulse_urgent_jobs_v2'
     so Android SystemUI displays a heads-up alert even when the app is killed.
     """
-    auth = get_fcm_access_token()
+    auth = await asyncio.to_thread(get_fcm_access_token)
     if not auth:
         return False
 
     token, project_id = auth
-
-    # Stringify all data payload fields for FCM v1 specification compliance
-    sanitized_data: Dict[str, str] = {
-        "title": str(title),
-        "body": str(body),
-        "click_action": "FLUTTER_NOTIFICATION_CLICK",
-    }
-    if data:
-        for k, v in data.items():
-            if isinstance(v, (dict, list)):
-                sanitized_data[k] = json.dumps(v)
-            elif v is not None:
-                sanitized_data[k] = str(v)
+    sanitized_data = _compact_fcm_data(title, body, data)
 
     message_target = {"topic": target} if is_topic else {"token": target}
 
@@ -233,7 +304,7 @@ async def send_fcm_message(
         "default_sound": False,
         "icon": "ic_notification",
         "notification_priority": "PRIORITY_MAX",
-        "visibility": "PUBLIC",
+        "visibility": "PRIVATE",
     }
     order_id = (data or {}).get("order_id")
     if order_id:
@@ -255,36 +326,26 @@ async def send_fcm_message(
     }
 
     url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; UTF-8",
-    }
 
     try:
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.post(url, headers=headers, json=message_payload)
-                if resp.status_code == 200:
-                    logger.info(f"FCM: Successfully sent push notification to {target} (status {resp.status_code})")
-                    return True
-                else:
-                    logger.warning(
-                        f"FCM: Google API error {resp.status_code} sending to {target}: {resp.text}"
-                    )
-                    return False
-        except ImportError:
-            import urllib.request
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(message_payload).encode("utf-8"),
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                if resp.status == 200:
-                    logger.info(f"FCM: Successfully sent push notification to {target} (status {resp.status})")
-                    return True
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; UTF-8",
+        }
+        status_code, resp_text = await _post_fcm_payload(url, headers, message_payload)
+        if status_code == 401:
+            auth = await asyncio.to_thread(_invalidate_and_refresh_token, token)
+            if not auth:
                 return False
+            token, _ = auth
+            headers["Authorization"] = f"Bearer {token}"
+            status_code, resp_text = await _post_fcm_payload(url, headers, message_payload)
+
+        if status_code == 200:
+            logger.info(f"FCM: Successfully sent push notification to {target} (status {status_code})")
+            return True
+        logger.warning(f"FCM: Google API error {status_code} sending to {target}: {resp_text[:300]}")
+        return False
     except Exception as e:
         logger.warning(f"FCM: Network error dispatching push notification: {e}")
         return False
@@ -301,12 +362,14 @@ def trigger_fcm_notification(
     """
     if not vendor_id:
         return
-    clean = re.sub(r"[^a-zA-Z0-9_-]", "_", vendor_id.strip())
+    clean = re.sub(r"[^a-z0-9_-]", "_", str(vendor_id).strip().lower()).strip("_")
+    if not clean:
+        return
     topic = f"vendor-{clean}"
 
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(
+        task = loop.create_task(
             send_fcm_message(
                 target=topic,
                 title=title,
@@ -315,6 +378,8 @@ def trigger_fcm_notification(
                 is_topic=True,
             )
         )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
     except RuntimeError:
         # No running event loop (e.g. background thread or test)
         try:

@@ -31,28 +31,29 @@ def get_lan_ip() -> str:
 
     # 1. Routing table lookup using dummy UDP connect (cross-platform, zero packets sent)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        if ip and not ip.startswith("127."):
-            return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
     except Exception:
         pass
 
-    # 2. System interface interrogation (macOS ipconfig, en0/en1/wlan0/eth0)
-    for iface in ("en0", "en1", "wlan0", "eth0"):
-        try:
-            out = subprocess.check_output(
-                ["ipconfig", "getifaddr", iface],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=1,
-            ).strip()
-            if out and not out.startswith("127."):
-                return out
-        except Exception:
-            pass
+    # 2. System interface interrogation (macOS only: ipconfig en0/en1/wlan0/eth0)
+    import sys
+    if sys.platform == "darwin":
+        for iface in ("en0", "en1", "wlan0", "eth0"):
+            try:
+                out = subprocess.check_output(
+                    ["ipconfig", "getifaddr", iface],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1,
+                ).strip()
+                if out and not out.startswith("127."):
+                    return out
+            except Exception:
+                pass
 
     # 3. Hostname socket lookup
     try:
@@ -159,6 +160,8 @@ class UdpDiscoveryServer:
                 self._sock.close()
             except Exception:
                 pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 udp_discovery = UdpDiscoveryServer()

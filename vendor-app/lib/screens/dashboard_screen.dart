@@ -24,7 +24,6 @@ import '../widgets/onboarding_dialog.dart';
 import '../services/google_auth_service.dart';
 import '../services/notification_service.dart';
 import '../services/order_history_service.dart';
-import 'auth_screen.dart';
 import 'history_screen.dart';
 import 'profile_screen.dart';
 import 'queue_screen.dart';
@@ -62,17 +61,30 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
   final List<PrintJob> _orders = [];
   final Set<String> _cancellingOrders = {};
+  final Set<String> _rejectingOrders = {};
   final Set<String> _verifyingOrders = {};
   final Set<String> _printingOrders = {};
   final Set<String> _settledOrderIds = {};
   final Set<String> _completedOrderIds = {};
   final Set<String> _unprintedPaidOrderIds = {};
   final Set<String> _knownJobIds = {};
+  bool _isPolling = false;
+  bool _hasCompletedInitialLoad = false;
+  int _statsLoadGeneration = 0;
+  int _orderLoadGeneration = 0;
+  int _localOrderMutationSeq = 0;
+  final Map<String, int> _orderMutationSeq = {};
+
+  void _touchOrder(String orderId) {
+    _orderMutationSeq[orderId] = ++_localOrderMutationSeq;
+  }
 
   int _completedJobsCount = 0;
   double _totalEarnings = 0.0;
-  int _bwPagesPrinted = 0;
-  int _colorPagesPrinted = 0;
+  double _lastServerEarnings = 0.0;
+  int _lastServerCompleted = 0;
+  double _clearedEarningsOffset = 0.0;
+  int _clearedCompletedOffset = 0;
   String _vendorUpiId = 'shop@okaxis';
   String _shopName = 'PrintPulse Shop';
   String _vendorEmail = '';
@@ -90,6 +102,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   bool _isConnected = false;
   bool _isConnecting = false;
   bool _isDisposed = false;
+  bool _isSigningOut = false;
 
   @override
   void initState() {
@@ -236,29 +249,54 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   }
 
   Future<void> _loadVendorStats() async {
+    final int statsGen = ++_statsLoadGeneration;
     try {
+      final prefs = await SharedPreferences.getInstance();
+      if (statsGen != _statsLoadGeneration) return;
+      final offsetKey = 'cleared_stats_offset_${widget.vendorId}';
+      final rawOffset = prefs.getString(offsetKey);
+      if (rawOffset != null && rawOffset.isNotEmpty) {
+        try {
+          final parsed = jsonDecode(rawOffset) as Map<String, dynamic>;
+          _clearedEarningsOffset = (parsed['earnings'] as num?)?.toDouble() ?? 0.0;
+          _clearedCompletedOffset = (parsed['completed'] as num?)?.toInt() ?? 0;
+        } catch (_) {}
+      }
+
       final client = widget.testHttpClient ?? http.Client();
       final bool ownsClient = widget.testHttpClient == null;
       try {
         final res = await client
-            .get(ApiConfig.vendorStatsUri(widget.vendorId))
+            .get(
+              ApiConfig.vendorStatsUri(widget.vendorId),
+              headers: await ApiConfig.authHeaders(),
+            )
             .timeout(const Duration(seconds: 4));
+        if (statsGen != _statsLoadGeneration) return;
         if (res.statusCode == 200 && mounted) {
           final data = jsonDecode(res.body) as Map<String, dynamic>;
-          final hiddenIds = await OrderHistoryService.getHiddenOrderIds();
-          if (hiddenIds.isNotEmpty && _totalEarnings == 0.0 && _completedJobsCount == 0) {
-            return;
+          final double? serverRev = (data['session_revenue'] as num?)?.toDouble();
+          final int? serverCompleted = (data['completed_orders'] as num?)?.toInt();
+
+          if (serverRev != null) _lastServerEarnings = serverRev;
+          if (serverCompleted != null) _lastServerCompleted = serverCompleted;
+
+          // If backend DELETE succeeded and reset counts below the stored offset, clear the offset.
+          final bool backendReset = (serverRev != null && serverRev < _clearedEarningsOffset) ||
+              (serverCompleted != null && serverCompleted < _clearedCompletedOffset);
+          if (backendReset) {
+            _clearedEarningsOffset = 0.0;
+            _clearedCompletedOffset = 0;
+            unawaited(prefs.remove(offsetKey));
           }
+
           setState(() {
-            _bwPagesPrinted = (data['bw_pages_printed'] as num?)?.toInt() ?? _bwPagesPrinted;
-            _colorPagesPrinted = (data['color_pages_printed'] as num?)?.toInt() ?? _colorPagesPrinted;
-            final rev = (data['session_revenue'] as num?)?.toDouble();
-            if (rev != null && rev > 0) {
-              _totalEarnings = rev;
+            if (serverRev != null) {
+              final double adjustedRev = serverRev - _clearedEarningsOffset;
+              _totalEarnings = adjustedRev > 0 ? adjustedRev : 0.0;
             }
-            final completed = (data['completed_orders'] as num?)?.toInt();
-            if (completed != null && completed > 0) {
-              _completedJobsCount = completed;
+            if (serverCompleted != null) {
+              _completedJobsCount = (serverCompleted - _clearedCompletedOffset).clamp(0, serverCompleted);
             }
           });
         }
@@ -271,28 +309,60 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   }
 
   Future<void> _loadInitialOrders({bool isPolling = false}) async {
+    if (_isSigningOut || _isDisposed) return;
+    if (isPolling && _isPolling) return;
+    _isPolling = true;
+    final int loadGeneration = ++_orderLoadGeneration;
+    final int requestStartSeq = _localOrderMutationSeq;
+    final int sessionGen = OrderHistoryService.sessionGeneration;
+    final int historyGen = OrderHistoryService.historyRefreshGeneration;
     final client = widget.testHttpClient ?? http.Client();
     final bool ownsClient = widget.testHttpClient == null;
     try {
       final uri = ApiConfig.vendorOrdersUri(widget.vendorId);
-      final res = await client.get(uri).timeout(const Duration(seconds: 6));
+      final res = await client
+          .get(uri, headers: await ApiConfig.authHeaders())
+          .timeout(const Duration(seconds: 6));
+      if (loadGeneration != _orderLoadGeneration || _isSigningOut || _isDisposed) return;
       if (res.statusCode == 200) {
         final dynamic decoded = jsonDecode(res.body);
         if (decoded is Map && decoded['orders'] is List) {
           final List<PrintJob> loaded = (decoded['orders'] as List)
+              .whereType<Map>()
               .map((o) => PrintJob.fromJson(Map<String, dynamic>.from(o)))
               .toList();
-          if (mounted && loaded.isNotEmpty) {
+          final List<PrintJob> newlyCompletedToRecord = [];
+          final List<PrintJob> alertsToFire = [];
+          final bool canAlertOnPoll = _hasCompletedInitialLoad;
+
+          if (mounted) {
+            final Set<String> serverIds =
+                loaded.map((j) => j.orderId).toSet();
             setState(() {
+              // Remove orders that are no longer active on the server (cancelled, completed, pruned)
+              // unless a print operation is actively in flight or a newer local WS update arrived.
+              _orders.removeWhere((existing) =>
+                  !serverIds.contains(existing.orderId) &&
+                  !_printingOrders.contains(existing.orderId) &&
+                  (_orderMutationSeq[existing.orderId] ?? 0) <= requestStartSeq);
+              _unprintedPaidOrderIds.removeWhere((id) =>
+                  !serverIds.contains(id) &&
+                  !_printingOrders.contains(id) &&
+                  (_orderMutationSeq[id] ?? 0) <= requestStartSeq);
+
               for (final job in loaded) {
-                // Cease active queue tracking and status polling once an order is completed
+                if ((_orderMutationSeq[job.orderId] ?? 0) > requestStartSeq) {
+                  continue;
+                }
                 if (_completedOrderIds.contains(job.orderId) ||
                     job.status.toLowerCase() == 'completed') {
                   _orders.removeWhere((o) => o.orderId == job.orderId);
-                  OrderHistoryService.recordOrder(
-                    widget.vendorId,
-                    job.copyWith(status: 'completed', paymentStatus: 'COMPLETED'),
-                  );
+                  _unprintedPaidOrderIds.remove(job.orderId);
+                  if (_completedOrderIds.add(job.orderId)) {
+                    newlyCompletedToRecord.add(
+                      job.copyWith(status: 'completed', paymentStatus: 'COMPLETED'),
+                    );
+                  }
                   continue;
                 }
 
@@ -308,36 +378,62 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 }
                 if (job.isPaid) {
                   _settledOrderIds.add(job.orderId);
+                } else {
+                  _unprintedPaidOrderIds.remove(job.orderId);
                 }
 
-                // If detected during periodic background polling and not seen before, alert vendor
-                if (isPolling &&
+                if (canAlertOnPoll &&
                     isBrandNew &&
                     (job.isPaid || job.isCash || job.isPaymentClaimed)) {
-                  if (job.isPaymentClaimed) {
-                    NotificationService.alertNewJob(
-                      title: 'Payment Claimed',
-                      body:
-                          'UPI Claimed: ₹${job.totalAmount.toStringAsFixed(2)} • Please verify payment',
-                      payload: job.orderId,
-                    );
-                  } else {
-                    NotificationService.alertNewJob(
-                      title: 'New Print Job',
-                      body:
-                          'Order #${job.orderId} • ${job.totalPages} pages • ₹${job.totalAmount.toStringAsFixed(2)}',
-                      payload: job.orderId,
-                    );
-                  }
+                  alertsToFire.add(job);
                 }
               }
             });
+            _hasCompletedInitialLoad = true;
+
+            if (historyGen == OrderHistoryService.historyRefreshGeneration) {
+              for (final completedJob in newlyCompletedToRecord) {
+                unawaited(
+                  OrderHistoryService.recordOrder(
+                    widget.vendorId,
+                    completedJob,
+                    expectedSessionGeneration: sessionGen,
+                  ),
+                );
+              }
+            }
+            for (final job in alertsToFire) {
+              if (job.isPaymentClaimed) {
+                NotificationService.alertNewJob(
+                  title: 'Payment Claimed',
+                  body:
+                      'UPI Claimed: ₹${job.totalAmount.toStringAsFixed(2)} • Please verify payment',
+                  payload: job.orderId,
+                  eventType: 'payment-claimed',
+                );
+              } else {
+                NotificationService.alertNewJob(
+                  title: 'New Print Job',
+                  body:
+                      'Order #${job.orderId} • ${job.totalPages} pages • ₹${job.totalAmount.toStringAsFixed(2)}',
+                  payload: job.orderId,
+                  eventType: job.isPaid
+                      ? 'order_paid'
+                      : ((job.isCash || job.isPendingCash)
+                          ? 'cash_selected'
+                          : 'new_job'),
+                );
+              }
+            }
           }
         }
       }
     } catch (e) {
       debugPrint('Failed to load initial orders: $e');
     } finally {
+      if (loadGeneration == _orderLoadGeneration) {
+        _isPolling = false;
+      }
       if (ownsClient) client.close();
     }
   }
@@ -348,11 +444,15 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     final client = widget.testHttpClient ?? http.Client();
     final bool ownsClient = widget.testHttpClient == null;
     try {
-      final res = await client.post(
-        ApiConfig.updateVendorUpiUri(widget.vendorId),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'upi_id': trimmed}),
-      );
+      final res = await client
+          .post(
+            ApiConfig.updateVendorUpiUri(widget.vendorId),
+            headers: await ApiConfig.authHeaders(
+              base: {'Content-Type': 'application/json'},
+            ),
+            body: jsonEncode({'upi_id': trimmed}),
+          )
+          .timeout(const Duration(seconds: 7));
       if (res.statusCode == 200) {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('upi_id', trimmed);
@@ -504,7 +604,8 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         );
       },
     );
-    controller.dispose();
+    // Defer disposal until dialog exit animation finishes (~320ms)
+    Future<void>.delayed(const Duration(milliseconds: 450), controller.dispose);
     if (result != null && result.isNotEmpty) {
       await _updateVendorUpi(result);
     }
@@ -526,6 +627,9 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted && !_isDisposed) {
+      if (!_isConnected && !_isConnecting) {
+        _connectWebSocket();
+      }
       _loadInitialOrders();
       _loadVendorStats();
     }
@@ -556,13 +660,20 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
     _reconnectTimer?.cancel();
     _channelSub?.cancel();
+    final oldChannel = _channel;
+    _channel = null;
+    if (oldChannel != null) {
+      unawaited(oldChannel.sink.close().catchError((_) {}));
+    }
 
     try {
       final wsUri = Uri.parse(ApiConfig.vendorWebSocketUrl(widget.vendorId));
-      _channel = WebSocketChannel.connect(wsUri);
+      final channel = WebSocketChannel.connect(wsUri);
+      _channel = channel;
 
-      _channelSub = _channel!.stream.listen(
+      _channelSub = channel.stream.listen(
         (data) {
+          if (channel != _channel || _isDisposed) return;
           if (!_isConnected && mounted) {
             setState(() {
               _isConnected = true;
@@ -572,6 +683,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           _handleWebSocketMessage(data);
         },
         onDone: () {
+          if (channel != _channel) return;
           if (!_isDisposed && mounted) {
             setState(() {
               _isConnected = false;
@@ -581,6 +693,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           }
         },
         onError: (error) {
+          if (channel != _channel) return;
           if (!_isDisposed && mounted) {
             setState(() {
               _isConnected = false;
@@ -591,7 +704,8 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         },
       );
 
-      _channel!.ready.then((_) {
+      channel.ready.then((_) {
+        if (channel != _channel) return;
         if (!_isDisposed && mounted) {
           setState(() {
             _isConnected = true;
@@ -600,6 +714,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           _loadInitialOrders();
         }
       }).catchError((_) {
+        if (channel != _channel) return;
         if (!_isDisposed && mounted) {
           setState(() {
             _isConnected = false;
@@ -629,17 +744,58 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     });
   }
 
-  void _playPaymentPing() {
-    NotificationService.playForegroundChime();
+  bool _mapSuppliesOrientation(Map<String, dynamic> map) {
+    final top = map['orientation'];
+    if (top != null && top.toString().trim().isNotEmpty) return true;
+    final docs = map['documents'];
+    if (docs is List && docs.isNotEmpty && docs.first is Map) {
+      final val = (docs.first as Map)['orientation'];
+      return val != null && val.toString().trim().isNotEmpty;
+    }
+    return false;
   }
 
-  void _applyPaidSettlement(PrintJob incomingPaidJob) {
+  bool _mapSuppliesPaymentMethod(Map<String, dynamic> map) {
+    final m = map['payment_method'] ?? map['paymentMethod'];
+    return m != null && m.toString().trim().isNotEmpty;
+  }
+
+  bool _mapSuppliesPayerName(Map<String, dynamic> map) {
+    final n = map['payer_name'] ?? map['payerName'] ?? map['customer_name'];
+    return n != null && n.toString().trim().isNotEmpty;
+  }
+
+  void _applyPaidSettlement(
+    PrintJob incomingPaidJob, {
+    bool hasOrientation = true,
+    bool hasPaymentMethod = true,
+    bool hasPayerName = true,
+  }) {
     final int existingIdx =
         _orders.indexWhere((o) => o.orderId == incomingPaidJob.orderId);
     final PrintJob settledJob = existingIdx >= 0
         ? _orders[existingIdx].copyWith(
             status: 'paid',
-            paidAt: incomingPaidJob.paidAt,
+            paymentStatus: 'PAID',
+            paymentMethod: hasPaymentMethod
+                ? incomingPaidJob.paymentMethod
+                : _orders[existingIdx].paymentMethod,
+            payerName: hasPayerName
+                ? incomingPaidJob.payerName
+                : _orders[existingIdx].payerName,
+            utrNumber: incomingPaidJob.utrNumber,
+            tokenCode: incomingPaidJob.tokenCode,
+            orientation: hasOrientation
+                ? incomingPaidJob.orientation
+                : _orders[existingIdx].orientation,
+            downloadUrl: incomingPaidJob.downloadUrl.isNotEmpty
+                ? incomingPaidJob.downloadUrl
+                : _orders[existingIdx].downloadUrl,
+            autoDeleteAfterPrint: incomingPaidJob.autoDeleteAfterPrint ||
+                _orders[existingIdx].autoDeleteAfterPrint,
+            paidAt: incomingPaidJob.paidAt ??
+                _orders[existingIdx].paidAt ??
+                DateTime.now().toIso8601String(),
             totalAmount: incomingPaidJob.totalAmount > 0
                 ? incomingPaidJob.totalAmount
                 : _orders[existingIdx].totalAmount,
@@ -650,11 +806,15 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 ? incomingPaidJob.documents
                 : _orders[existingIdx].documents,
           )
-        : incomingPaidJob.copyWith(status: 'paid');
+        : incomingPaidJob.copyWith(
+            status: 'paid',
+            paymentStatus: 'PAID',
+            paidAt: incomingPaidJob.paidAt ?? DateTime.now().toIso8601String(),
+          );
 
     final bool firstSettlement = _settledOrderIds.add(settledJob.orderId);
     _knownJobIds.add(settledJob.orderId);
-    OrderHistoryService.recordOrder(widget.vendorId, settledJob);
+    _touchOrder(settledJob.orderId);
 
     setState(() {
       _orders.removeWhere((o) => o.orderId == settledJob.orderId);
@@ -662,23 +822,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
       if (firstSettlement) {
         _totalEarnings += settledJob.totalAmount;
         _completedJobsCount += 1;
-        if (settledJob.isColor) {
-          _colorPagesPrinted += settledJob.totalPages;
-        } else {
-          _bwPagesPrinted += settledJob.totalPages;
-        }
       }
     });
 
     _loadVendorStats();
 
     if (firstSettlement && mounted) {
-      _playPaymentPing();
       NotificationService.alertNewJob(
         title: 'New Print Job',
         body:
             'Paid: Order #${settledJob.orderId} • ${settledJob.totalPages} pages • ₹${settledJob.totalAmount.toStringAsFixed(2)}',
         payload: settledJob.orderId,
+        eventType: 'order_paid',
       );
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -713,8 +868,13 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
       if (event == 'ORDER_CANCELLED' || event == 'order_cancelled') {
         final cancelledId = data['order_id']?.toString();
         if (cancelledId != null) {
+          _touchOrder(cancelledId);
           setState(() {
             _orders.removeWhere((o) => o.orderId == cancelledId);
+            _unprintedPaidOrderIds.remove(cancelledId);
+            _printingOrders.remove(cancelledId);
+            _settledOrderIds.remove(cancelledId);
+            _knownJobIds.remove(cancelledId);
           });
         }
         return;
@@ -748,25 +908,27 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           status == 'paid_queued') {
         orderMap['payment_status'] = 'PAYMENT_CLAIMED';
         final claimedJob = PrintJob.fromJson(orderMap);
-        _knownJobIds.add(claimedJob.orderId);
+        final bool isNewClaim = _knownJobIds.add(claimedJob.orderId);
+        _touchOrder(claimedJob.orderId);
         setState(() {
           _orders.removeWhere((o) => o.orderId == claimedJob.orderId);
           _orders.insert(0, claimedJob);
         });
-
-        _playPaymentPing();
 
         final utrText = claimedJob.utrNumber != null &&
                 claimedJob.utrNumber!.isNotEmpty
             ? ' • UTR #${claimedJob.utrNumber}'
             : '';
 
-        NotificationService.alertNewJob(
-          title: 'Payment Claimed',
-          body:
-              'UPI Claimed: ₹${claimedJob.totalAmount.toStringAsFixed(2)}$utrText. Please verify payment.',
-          payload: claimedJob.orderId,
-        );
+        if (isNewClaim || event == 'payment-claimed') {
+          NotificationService.alertNewJob(
+            title: 'Payment Claimed',
+            body:
+                'UPI Claimed: ₹${claimedJob.totalAmount.toStringAsFixed(2)}$utrText. Please verify payment.',
+            payload: claimedJob.orderId,
+            eventType: 'payment-claimed',
+          );
+        }
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -803,10 +965,13 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           pStatus == 'REJECTED') {
         final rejId = data['order_id']?.toString() ?? data['job_id']?.toString() ?? orderMap['order_id']?.toString();
         if (rejId != null) {
+          _touchOrder(rejId);
           setState(() {
             _orders.removeWhere((o) => o.orderId == rejId);
             _unprintedPaidOrderIds.remove(rejId);
             _printingOrders.remove(rejId);
+            _settledOrderIds.remove(rejId);
+            _knownJobIds.remove(rejId);
           });
         }
         return;
@@ -826,8 +991,16 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           (data['type'] == 'status_update' && data['status'] == 'paid') ||
           (data['event'] == 'status_update' && data['status'] == 'paid')) {
         orderMap['status'] = 'paid';
+        final bool hasOrientation = _mapSuppliesOrientation(orderMap);
+        final bool hasPaymentMethod = _mapSuppliesPaymentMethod(orderMap);
+        final bool hasPayerName = _mapSuppliesPayerName(orderMap);
         final paidJob = PrintJob.fromJson(orderMap);
-        _applyPaidSettlement(paidJob);
+        _applyPaidSettlement(
+          paidJob,
+          hasOrientation: hasOrientation,
+          hasPaymentMethod: hasPaymentMethod,
+          hasPayerName: hasPayerName,
+        );
         return;
       }
 
@@ -843,12 +1016,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                   event == 'NEW_PRINT_JOB'))) {
         final cashJob = PrintJob.fromJson(orderMap);
         final bool isNew = _knownJobIds.add(cashJob.orderId);
+        _touchOrder(cashJob.orderId);
         setState(() {
           _orders.removeWhere((o) => o.orderId == cashJob.orderId);
           _orders.insert(0, cashJob);
         });
-
-        _playPaymentPing();
 
         final tokenSuffix =
             cashJob.tokenCode != null && cashJob.tokenCode!.isNotEmpty
@@ -861,6 +1033,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
             body:
                 'Cash Order: ${cashJob.orderId}$tokenSuffix • Pay at Counter ₹${cashJob.totalAmount.toStringAsFixed(2)}',
             payload: cashJob.orderId,
+            eventType: 'cash_selected',
           );
         }
 
@@ -897,22 +1070,28 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           event == 'NEW_PRINT_JOB') {
         final job = PrintJob.fromJson(orderMap);
         if (job.isPaid) {
-          _applyPaidSettlement(job);
+          _applyPaidSettlement(
+            job,
+            hasOrientation: _mapSuppliesOrientation(orderMap),
+            hasPaymentMethod: _mapSuppliesPaymentMethod(orderMap),
+            hasPayerName: _mapSuppliesPayerName(orderMap),
+          );
           return;
         }
         if (job.isCash || job.isPendingCash) {
           final bool isNew = _knownJobIds.add(job.orderId);
+          _touchOrder(job.orderId);
           setState(() {
             _orders.removeWhere((o) => o.orderId == job.orderId);
             _orders.insert(0, job);
           });
-          _playPaymentPing();
           if (isNew) {
             NotificationService.alertNewJob(
               title: 'New Print Job',
               body:
                   'Order #${job.orderId} • ${job.totalPages} pages • ₹${job.totalAmount.toStringAsFixed(2)}',
               payload: job.orderId,
+              eventType: 'cash_selected',
             );
           }
           return;
@@ -1020,6 +1199,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
   Future<void> _handlePrintOrder(PrintJob job) async {
     if (_printingOrders.contains(job.orderId)) return;
+    final int sessionGen = OrderHistoryService.sessionGeneration;
 
     if (!job.isPaid) {
       if (job.isUpi) {
@@ -1068,9 +1248,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           paymentStatus: 'COMPLETED',
           paidAt: job.paidAt ?? DateTime.now().toIso8601String(),
         );
-        unawaited(OrderHistoryService.recordOrder(widget.vendorId, completedJob));
+        unawaited(
+          OrderHistoryService.recordOrder(
+            widget.vendorId,
+            completedJob,
+            expectedSessionGeneration: sessionGen,
+          ),
+        );
         if (!mounted) return;
-        _historyScreenKey.currentState?.recordCompletedJobLocally(completedJob);
+        _historyScreenKey.currentState?.recordCompletedJobLocally(
+          completedJob,
+          expectedSessionGeneration: sessionGen,
+        );
 
         final bool autoDeleted = job.autoDeleteAfterPrint || job.isPrivate;
         if (!mounted) return;
@@ -1129,6 +1318,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   Future<void> _handleConfirmCashAndPrint(PrintJob job) async {
     final orderId = job.orderId;
     if (_printingOrders.contains(orderId)) return;
+    final int sessionGen = OrderHistoryService.sessionGeneration;
 
     setState(() {
       _printingOrders.add(orderId);
@@ -1143,14 +1333,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         paidAt: DateTime.now().toIso8601String(),
       );
 
+      bool confirmedOnServer = false;
       try {
         final response = await client.post(
           ApiConfig.confirmCashUri(orderId),
-          headers: {'Content-Type': 'application/json'},
+          headers: await ApiConfig.authHeaders(
+            base: {'Content-Type': 'application/json'},
+          ),
           body: jsonEncode({'confirmed_by': 'vendor'}),
-        ).timeout(const Duration(seconds: 4));
+        ).timeout(const Duration(seconds: 7));
 
         if (response.statusCode == 200) {
+          confirmedOnServer = true;
           final dynamic data = jsonDecode(response.body);
           if (data is Map && data['order'] is Map) {
             paidJob = PrintJob.fromJson(
@@ -1158,14 +1352,37 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           } else if (data is Map && data['order_id'] != null) {
             paidJob = PrintJob.fromJson(Map<String, dynamic>.from(data));
           }
+        } else {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Could not confirm cash payment (HTTP ${response.statusCode}). Order was not printed.',
+                ),
+                backgroundColor: AppColors.dangerRed,
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+          }
+          return;
         }
       } catch (e) {
-        debugPrint('Warning: Cash confirmation network error: $e');
+        debugPrint('Cash confirmation network error: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Network error confirming cash payment. Order was not printed.'),
+              backgroundColor: AppColors.dangerRed,
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        return;
       } finally {
         if (ownsClient) client.close();
       }
 
-      if (!mounted) return;
+      if (!confirmedOnServer || !mounted) return;
 
       // Update session total earnings and order state locally
       _applyPaidSettlement(paidJob);
@@ -1196,9 +1413,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           paymentStatus: 'COMPLETED',
           paidAt: paidJob.paidAt ?? DateTime.now().toIso8601String(),
         );
-        unawaited(OrderHistoryService.recordOrder(widget.vendorId, completedJob));
+        unawaited(
+          OrderHistoryService.recordOrder(
+            widget.vendorId,
+            completedJob,
+            expectedSessionGeneration: sessionGen,
+          ),
+        );
         if (!mounted) return;
-        _historyScreenKey.currentState?.recordCompletedJobLocally(completedJob);
+        _historyScreenKey.currentState?.recordCompletedJobLocally(
+          completedJob,
+          expectedSessionGeneration: sessionGen,
+        );
 
         final bool autoDeleted = paidJob.autoDeleteAfterPrint || paidJob.isPrivate;
         if (!mounted) return;
@@ -1259,6 +1485,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   Future<void> _handleVerifyPaymentAndPrint(PrintJob job) async {
     final orderId = job.orderId;
     if (_printingOrders.contains(orderId)) return;
+    final int sessionGen = OrderHistoryService.sessionGeneration;
 
     setState(() {
       _printingOrders.add(orderId);
@@ -1363,9 +1590,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           paymentStatus: 'COMPLETED',
           paidAt: paidJob.paidAt ?? DateTime.now().toIso8601String(),
         );
-        unawaited(OrderHistoryService.recordOrder(widget.vendorId, completedJob));
+        unawaited(
+          OrderHistoryService.recordOrder(
+            widget.vendorId,
+            completedJob,
+            expectedSessionGeneration: sessionGen,
+          ),
+        );
         if (!mounted) return;
-        _historyScreenKey.currentState?.recordCompletedJobLocally(completedJob);
+        _historyScreenKey.currentState?.recordCompletedJobLocally(
+          completedJob,
+          expectedSessionGeneration: sessionGen,
+        );
 
         final bool autoDeleted = paidJob.autoDeleteAfterPrint || paidJob.isPrivate;
         ScaffoldMessenger.of(context).clearSnackBars();
@@ -1425,6 +1661,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
   Future<void> _markOrderCompleted(PrintJob job) async {
     final orderId = job.orderId;
     if (_printingOrders.contains(orderId)) return;
+    final int sessionGen = OrderHistoryService.sessionGeneration;
 
     setState(() {
       _printingOrders.add(orderId);
@@ -1462,14 +1699,24 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         }
       });
 
-      unawaited(OrderHistoryService.recordOrder(widget.vendorId, completedJob));
+      unawaited(
+        OrderHistoryService.recordOrder(
+          widget.vendorId,
+          completedJob,
+          expectedSessionGeneration: sessionGen,
+        ),
+      );
       if (!mounted) return;
-      _historyScreenKey.currentState?.recordCompletedJobLocally(completedJob);
+      _historyScreenKey.currentState?.recordCompletedJobLocally(
+        completedJob,
+        expectedSessionGeneration: sessionGen,
+      );
 
       if (job.autoDeleteAfterPrint || job.isPrivate) {
         try {
           final ordersDir = await getOrdersDirectory();
-          final localFile = File('${ordersDir.path}/$orderId.pdf');
+          final safeId = OrderHistoryService.sanitizeOrderFileName(orderId);
+          final localFile = File('${ordersDir.path}/$safeId.pdf');
           if (localFile.existsSync()) {
             localFile.deleteSync();
           }
@@ -1512,45 +1759,52 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
   Future<void> _handleRejectPayment(PrintJob job) async {
     final orderId = job.orderId;
+    if (_rejectingOrders.contains(orderId) || _printingOrders.contains(orderId)) return;
+    setState(() {
+      _rejectingOrders.add(orderId);
+    });
     final client = widget.testHttpClient ?? http.Client();
     final bool ownsClient = widget.testHttpClient == null;
     try {
       final response = await client.post(
         ApiConfig.verifyJobPaymentUri(orderId),
-        headers: {'Content-Type': 'application/json'},
+        headers: await ApiConfig.authHeaders(
+          base: {'Content-Type': 'application/json'},
+        ),
         body: jsonEncode({'approved': false, 'verified_by': 'vendor_dashboard'}),
       ).timeout(const Duration(seconds: 7));
 
+      if (!mounted) return;
+
       if (response.statusCode == 200) {
+        _touchOrder(orderId);
         setState(() {
           _orders.removeWhere((o) => o.orderId == orderId);
           _unprintedPaidOrderIds.remove(orderId);
           _printingOrders.remove(orderId);
+          _settledOrderIds.remove(orderId);
+          _knownJobIds.remove(orderId);
         });
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).clearSnackBars();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Payment claim rejected for ${job.orderId}'),
-              backgroundColor: AppColors.dangerRed,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-          );
-        }
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Payment claim rejected for ${job.orderId}'),
+            backgroundColor: AppColors.dangerRed,
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        );
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).clearSnackBars();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Failed to reject order (${response.statusCode}): ${response.body}'),
-              backgroundColor: AppColors.dangerRed,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-          );
-        }
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to reject order (HTTP ${response.statusCode}).'),
+            backgroundColor: AppColors.dangerRed,
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        );
       }
     } catch (e) {
       debugPrint('Error rejecting payment: $e');
@@ -1558,7 +1812,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Network error rejecting order: $e'),
+            content: const Text('Network error rejecting order. Please try again.'),
             backgroundColor: AppColors.dangerRed,
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1567,6 +1821,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
       }
     } finally {
       if (ownsClient) client.close();
+      if (mounted) {
+        setState(() {
+          _rejectingOrders.remove(orderId);
+        });
+      }
     }
   }
 
@@ -2088,29 +2347,49 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
       ScaffoldMessenger.of(context).clearSnackBars();
 
-      // 2. Perform background sign-out & credential clearing
+      // 2. Stop polling and invalidate in-flight loads before clearing session history;
+      //    unsubscribe without blocking offline sign-out.
+      _isSigningOut = true;
+      _pollingTimer?.cancel();
+      _pollingTimer = null;
+      _reconnectTimer?.cancel();
+      _reconnectTimer = null;
+      _orderLoadGeneration++;
+      _statsLoadGeneration++;
+      OrderHistoryService.invalidateSession();
+      unawaited(NotificationService.unsubscribeFromVendorTopic(widget.vendorId));
+      await OrderHistoryService.clearLocalHistory(widget.vendorId);
       await GoogleAuthService.signOut();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
+      for (final key in const [
+        'vendor_id',
+        'shop_url',
+        'email',
+        'name',
+        'vendor_name',
+        'shop_name',
+        'upi_id',
+        'phone',
+        'session_token',
+        'picture',
+        'bw_price',
+        'color_price',
+        'onboarded',
+        'onboarding_completed',
+      ]) {
+        await prefs.remove(key);
+      }
 
       if (!mounted) return;
 
-      // 3. Ensure the dialog's reverse transition (320ms) has fully finished
-      // so all dialog Elements and InheritedTheme dependents are cleanly unmounted
+      // 3. Ensure dialog exit animation finishes before tearing down DashboardScreen
       await Future<void>.delayed(const Duration(milliseconds: 350));
       if (!mounted) return;
 
-      // 4. Update top-level declarative auth state
-      activeVendorIdNotifier.value = null;
+      // 4. Drive root auth transition declaratively via notifiers (no double-mount)
+      activeShowQrOnLoadNotifier.value = false;
       activeShopUrlNotifier.value = '';
-
-      // 5. Cleanly reset root navigator to AuthScreen with zero orphaned dependents
-      Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder: (_) => const AuthScreen(key: ValueKey('auth_screen')),
-        ),
-        (route) => false,
-      );
+      activeVendorIdNotifier.value = null;
     }
   }
 
@@ -2782,21 +3061,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                       final String primaryLabel;
                       final VoidCallback? onPrimaryAction;
 
-                      if (job.isPaymentClaimed) {
-                        primaryGradientColors = const [
-                          Color(0xFF10B981),
-                          Color(0xFF059669),
-                        ];
-                        primaryShadowColor = const Color(0xFF10B981);
-                        primaryIconData = Icons.verified_rounded;
-                        primaryLabel = isPreparing
-                            ? 'PREPARING...'
-                            : 'VERIFY & PRINT';
-                        onPrimaryAction = isPreparing
-                            ? null
-                            : () => _handleVerifyPaymentAndPrint(job);
-                      } else if (isPaid ||
-                          (!job.isCash && !job.isCashAtCounter)) {
+                      if (isPaid) {
                         primaryGradientColors = const [
                           AppColors.primaryPurple,
                           AppColors.activePurple,
@@ -2809,6 +3074,19 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                         onPrimaryAction = isPreparing
                             ? null
                             : () => _handlePrintOrder(job);
+                      } else if (job.isPaymentClaimed) {
+                        primaryGradientColors = const [
+                          Color(0xFF10B981),
+                          Color(0xFF059669),
+                        ];
+                        primaryShadowColor = const Color(0xFF10B981);
+                        primaryIconData = Icons.verified_rounded;
+                        primaryLabel = isPreparing
+                            ? 'PREPARING...'
+                            : 'VERIFY & PRINT';
+                        onPrimaryAction = isPreparing
+                            ? null
+                            : () => _handleVerifyPaymentAndPrint(job);
                       } else {
                         primaryGradientColors = const [
                           Color(0xFFF59E0B),
@@ -2952,7 +3230,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                                   ),
                                 ),
                                 const SizedBox(width: 8),
-                                if (isNotPrinted)
+                                if (isNotPrinted && isPaid)
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 10, vertical: 5),
@@ -3323,7 +3601,9 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                                   child: SizedBox(
                                     height: 44,
                                     child: OutlinedButton.icon(
-                                      onPressed: isCancelling
+                                      onPressed: (isCancelling ||
+                                              isPreparing ||
+                                              _rejectingOrders.contains(job.orderId))
                                           ? null
                                           : () {
                                               if (isPaid) {
@@ -4105,7 +4385,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
               sectionKey: 'app_info',
               icon: Icons.info_outline_rounded,
               title: 'App Info & Support',
-              subtitle: 'v1.0.0 • Developer Portfolio',
+              subtitle: 'v1.0.1 • Developer Portfolio',
               primaryTextColor: primaryTextColor,
               secondaryTextColor: secondaryTextColor,
               trailingBadge: Container(
@@ -4356,12 +4636,50 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                   vendorId: widget.vendorId,
                   testHttpClient: widget.testHttpClient,
                   testPrintExecutor: widget.testPrintExecutor,
-                  onHistoryCleared: () {
+                  onHistoryCleared: (bool serverDeleteSucceeded) {
+                    _statsLoadGeneration++;
+                    if (serverDeleteSucceeded) {
+                      _clearedEarningsOffset = 0.0;
+                      _clearedCompletedOffset = 0;
+                      _lastServerEarnings = 0.0;
+                      _lastServerCompleted = 0;
+                      unawaited(() async {
+                        try {
+                          final prefs = await SharedPreferences.getInstance();
+                          await prefs.remove(
+                            'cleared_stats_offset_${widget.vendorId}',
+                          );
+                        } catch (_) {}
+                      }());
+                    } else {
+                      final double candidateEarnings =
+                          _clearedEarningsOffset + _totalEarnings;
+                      final int candidateCompleted =
+                          _clearedCompletedOffset + _completedJobsCount;
+                      _clearedEarningsOffset =
+                          candidateEarnings > _lastServerEarnings
+                              ? candidateEarnings
+                              : _lastServerEarnings;
+                      _clearedCompletedOffset =
+                          candidateCompleted > _lastServerCompleted
+                              ? candidateCompleted
+                              : _lastServerCompleted;
+                      unawaited(() async {
+                        try {
+                          final prefs = await SharedPreferences.getInstance();
+                          await prefs.setString(
+                            'cleared_stats_offset_${widget.vendorId}',
+                            jsonEncode({
+                              'earnings': _clearedEarningsOffset,
+                              'completed': _clearedCompletedOffset,
+                            }),
+                          );
+                        } catch (_) {}
+                      }());
+                    }
                     setState(() {
                       _totalEarnings = 0.0;
                       _completedJobsCount = 0;
-                      _bwPagesPrinted = 0;
-                      _colorPagesPrinted = 0;
                       _settledOrderIds.clear();
                     });
                   },

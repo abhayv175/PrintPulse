@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -20,7 +21,7 @@ class HistoryScreen extends StatefulWidget {
   final http.Client? testHttpClient;
   final PrintLayoutExecutor? testPrintExecutor;
   final VoidCallback? onRefreshRequested;
-  final VoidCallback? onHistoryCleared;
+  final ValueChanged<bool>? onHistoryCleared;
 
   const HistoryScreen({
     super.key,
@@ -97,8 +98,15 @@ class HistoryScreenState extends State<HistoryScreen> {
   }
 
   /// Records an order locally in local storage as soon as it completes printing on this vendor device.
-  Future<void> recordCompletedJobLocally(PrintJob job) async {
-    await OrderHistoryService.recordOrder(widget.vendorId, job);
+  Future<void> recordCompletedJobLocally(
+    PrintJob job, {
+    int? expectedSessionGeneration,
+  }) async {
+    await OrderHistoryService.recordOrder(
+      widget.vendorId,
+      job,
+      expectedSessionGeneration: expectedSessionGeneration,
+    );
     await _loadLocalHistory();
   }
 
@@ -106,20 +114,25 @@ class HistoryScreenState extends State<HistoryScreen> {
   /// then optionally syncs with backend and saves any remote orders to local storage.
   Future<void> fetchHistory() async {
     if (!mounted) return;
+    final int historyGen = OrderHistoryService.historyRefreshGeneration;
     setState(() {
       _errorMessage = null;
     });
 
     // 1. First ensure all device-local orders are loaded immediately
     await _loadLocalHistory();
+    if (historyGen != OrderHistoryService.historyRefreshGeneration) return;
 
     final client = widget.testHttpClient ?? http.Client();
     final bool ownsClient = widget.testHttpClient == null;
 
     try {
       final uri = ApiConfig.vendorHistoryUri(widget.vendorId);
-      final response = await client.get(uri).timeout(const Duration(seconds: 4));
+      final response = await client
+          .get(uri, headers: await ApiConfig.authHeaders(targetUri: uri))
+          .timeout(const Duration(seconds: 4));
 
+      if (historyGen != OrderHistoryService.historyRefreshGeneration) return;
       if (response.statusCode == 200) {
         final decoded = jsonDecode(response.body);
         final List<dynamic> rawOrders = decoded is Map && decoded['orders'] is List
@@ -147,9 +160,10 @@ class HistoryScreenState extends State<HistoryScreen> {
           }
         }
         final List<PrintJob> combined = mergedMap.values.toList()
-          ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+          ..sort(OrderHistoryService.compareByPaymentTimeDesc);
 
         final cachedIds = await OrderHistoryService.getCachedFileOrderIds(combined);
+        if (historyGen != OrderHistoryService.historyRefreshGeneration) return;
 
         if (mounted) {
           setState(() {
@@ -161,7 +175,11 @@ class HistoryScreenState extends State<HistoryScreen> {
         }
 
         // Persist merged order batch to local storage
-        await OrderHistoryService.saveAllOrders(widget.vendorId, combined);
+        await OrderHistoryService.saveAllOrders(
+          widget.vendorId,
+          combined,
+          expectedHistoryGeneration: historyGen,
+        );
       } else {
         // Ephemeral pass-through: 404 or non-200 is expected when completed jobs are purged from server RAM.
         // We gracefully display local device history without raising an error banner.
@@ -352,7 +370,7 @@ class HistoryScreenState extends State<HistoryScreen> {
       builder: (ctx) => _buildDeleteConfirmDialog(ctx),
     );
 
-    if (confirmed == true) {
+    if (confirmed == true && mounted) {
       await _executeDeleteAllHistory();
     }
   }
@@ -370,10 +388,14 @@ class HistoryScreenState extends State<HistoryScreen> {
 
     try {
       // 1. Send permanent DELETE request to the backend history endpoint
+      bool serverDeleteSucceeded = false;
       try {
         final uri = ApiConfig.deleteVendorHistoryUri(widget.vendorId);
-        final response =
-            await client.delete(uri).timeout(const Duration(seconds: 5));
+        final response = await client
+            .delete(uri, headers: await ApiConfig.authHeaders())
+            .timeout(const Duration(seconds: 5));
+        serverDeleteSucceeded =
+            response.statusCode >= 200 && response.statusCode < 300;
         debugPrint(
             'HistoryScreen: Server DELETE history returned HTTP ${response.statusCode}');
       } catch (networkError) {
@@ -411,7 +433,7 @@ class HistoryScreenState extends State<HistoryScreen> {
         });
 
         // Notify dashboard to reset session earnings and completed jobs count
-        widget.onHistoryCleared?.call();
+        widget.onHistoryCleared?.call(serverDeleteSucceeded);
 
         // 5. Show green "History cleared" snackbar
         ScaffoldMessenger.of(context).clearSnackBars();
@@ -1089,7 +1111,8 @@ class HistoryScreenState extends State<HistoryScreen> {
   void _showOrderDetailsModal(BuildContext context, PrintJob job) async {
     final palette = PrintPulsePalette.of(context);
     final ordersDir = await getOrdersDirectory();
-    final localFile = File('${ordersDir.path}/${job.orderId}.pdf');
+    final safeName = OrderHistoryService.sanitizeOrderFileName(job.orderId);
+    final localFile = File('${ordersDir.path}/$safeName.pdf');
     final bool fileExists = localFile.existsSync();
     final bool canOpenDocument = fileExists && !job.autoDeleteAfterPrint;
 
@@ -1389,35 +1412,67 @@ class HistoryScreenState extends State<HistoryScreen> {
         ),
       );
 
+      final int sessionGen = OrderHistoryService.sessionGeneration;
       final ordersDir = await getOrdersDirectory();
-      final localFile = File('${ordersDir.path}/${job.orderId}.pdf');
+      final safeOrderId = OrderHistoryService.sanitizeOrderFileName(job.orderId);
+      final localFile = File('${ordersDir.path}/$safeOrderId.pdf');
       Uint8List? pdfBytes;
 
-      if (localFile.existsSync() && localFile.lengthSync() > 0) {
-        pdfBytes = localFile.readAsBytesSync();
-      } else {
-        // Re-fetch document from backend download endpoint
-        String rawDownloadUrl = job.downloadUrl;
-        if (rawDownloadUrl.isEmpty && job.documents.isNotEmpty) {
-          rawDownloadUrl = job.documents.first.downloadUrl;
+      final bool isPrivateOrder = job.autoDeleteAfterPrint || job.isPrivate;
+      if (isPrivateOrder && localFile.existsSync()) {
+        // Always purge any leftover cached PDF for private/auto-delete orders upfront
+        try {
+          localFile.deleteSync();
+        } catch (e) {
+          debugPrint('Error purging leftover private PDF before reprint: $e');
         }
-        if (rawDownloadUrl.isEmpty) {
-          rawDownloadUrl = ApiConfig.downloadDocumentUri(job.orderId).toString();
+      }
+      if (!isPrivateOrder && localFile.existsSync() && localFile.lengthSync() >= 4) {
+        final cached = localFile.readAsBytesSync();
+        if (cached.length >= 4 &&
+            cached[0] == 0x25 &&
+            cached[1] == 0x50 &&
+            cached[2] == 0x44 &&
+            cached[3] == 0x46) {
+          pdfBytes = cached;
         }
+      }
+      if (pdfBytes == null) {
+        // Re-fetch complete merged document from backend download endpoint
+        final String rawDownloadUrl = job.downloadUrl.isNotEmpty
+            ? job.downloadUrl
+            : ApiConfig.downloadDocumentUri(job.orderId).toString();
 
         final normalizedUrl = normalizeDownloadUrl(rawDownloadUrl);
+        final parsedUri = Uri.parse(normalizedUrl);
+        final expectedHost = Uri.parse(ApiConfig.restBaseUrl).host.toLowerCase();
+        final safeUri = (parsedUri.host.isNotEmpty &&
+                parsedUri.host.toLowerCase() == expectedHost)
+            ? parsedUri
+            : ApiConfig.downloadDocumentUri(job.orderId);
         final client = widget.testHttpClient ?? http.Client();
         final bool ownsClient = widget.testHttpClient == null;
         try {
           final res = await client
-              .get(Uri.parse(normalizedUrl))
+              .get(safeUri)
               .timeout(const Duration(seconds: 90));
-          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-            try {
-              localFile.writeAsBytesSync(res.bodyBytes, flush: true);
-              pdfBytes = localFile.readAsBytesSync();
-            } catch (_) {
-              pdfBytes = res.bodyBytes;
+          if (res.statusCode == 200 &&
+              res.bodyBytes.length >= 4 &&
+              res.bodyBytes[0] == 0x25 &&
+              res.bodyBytes[1] == 0x50 &&
+              res.bodyBytes[2] == 0x44 &&
+              res.bodyBytes[3] == 0x46) {
+            pdfBytes = res.bodyBytes;
+            if (!isPrivateOrder) {
+              try {
+                await OrderHistoryService.writeCachedPdf(
+                  vendorId: widget.vendorId,
+                  orderId: safeOrderId,
+                  targetFile: localFile,
+                  bytes: res.bodyBytes,
+                  expectedSessionGeneration: sessionGen,
+                );
+              } catch (_) {}
             }
           }
         } finally {
@@ -1458,32 +1513,28 @@ class HistoryScreenState extends State<HistoryScreen> {
 
       final PdfPageFormat format =
           job.isLandscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+      final Uint8List finalBytes = pdfBytes;
 
       final bool printed;
       if (widget.testPrintExecutor != null) {
         printed = await widget.testPrintExecutor!(
-          pdfBytes: pdfBytes,
-          name: '${job.orderId}.pdf',
+          pdfBytes: finalBytes,
+          name: '$safeOrderId.pdf',
           format: format,
           dynamicLayout: false,
         );
       } else {
         printed = await Printing.layoutPdf(
-          name: '${job.orderId}.pdf',
+          name: '$safeOrderId.pdf',
           format: format,
           dynamicLayout: false,
-          onLayout: (_) async =>
-              localFile.existsSync() ? localFile.readAsBytesSync() : pdfBytes!,
+          onLayout: (_) async => finalBytes,
         );
       }
 
-      if (printed && (job.autoDeleteAfterPrint || job.isPrivate)) {
+      if (isPrivateOrder && localFile.existsSync()) {
         try {
-          if (localFile.existsSync()) {
-            localFile.deleteSync();
-            debugPrint(
-                'Auto-deleted reprinted private document: ${localFile.path}');
-          }
+          localFile.deleteSync();
         } catch (e) {
           debugPrint('Error deleting local PDF after reprint: $e');
         }
